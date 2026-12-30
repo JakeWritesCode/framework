@@ -22,6 +22,7 @@ import (
 type Store struct {
 	pool   *pgxpool.Pool
 	outbox outbox.Config
+	jobs   jobInserter
 }
 
 // New creates a users store over the host pool.
@@ -104,6 +105,9 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, fact events.Us
 		}
 		if tag.RowsAffected() == 0 {
 			return fmt.Errorf("delete account: %w", domain.ErrProfileNotFound)
+		}
+		if _, err := tx.Exec(ctx, "DELETE FROM user_exports WHERE user_id = $1::uuid", userID); err != nil {
+			return fmt.Errorf("delete account exports: %w", err)
 		}
 		tag, err = tx.Exec(ctx, "DELETE FROM profiles WHERE id = $1::uuid", userID)
 		if err != nil {

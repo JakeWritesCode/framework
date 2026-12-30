@@ -564,14 +564,12 @@ func TestHostAndWorkerWireRiverJobsAndKeepRiverOptional(t *testing.T) {
 		t.Fatal("worker did not stop")
 	}
 
-	idleWorker, err := newWorker(context.Background(), workerCfg, workerOptions{
-		Logger: workerTestLogger(&syncBuffer{}),
-	})
+	emptyClient, err := jobs.NewInsertClient(api.pool, jobs.NewRegistry())
 	if err != nil {
-		t.Fatalf("create idle worker: %v", err)
+		t.Fatalf("create client for empty registry: %v", err)
 	}
-	if idleWorker.jobClient != nil {
-		t.Fatal("worker job client should be nil without registered jobs")
+	if emptyClient != nil {
+		t.Fatal("an empty job registry should keep River optional")
 	}
 }
 

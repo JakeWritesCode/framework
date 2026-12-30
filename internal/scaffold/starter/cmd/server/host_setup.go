@@ -17,6 +17,7 @@ import (
 	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
 	"example.com/you/framework/internal/scaffold/starter/internal/users"
+	"example.com/you/framework/jobs"
 	"example.com/you/framework/problem"
 	"example.com/you/framework/telemetry"
 )
@@ -133,6 +134,18 @@ func (h *host) buildRouter(ctx context.Context, opts hostOptions, mcpMetrics *te
 	}
 	services.Browser.SetAccounts(usersApp.Accounts())
 	services.Access.SetAccounts(usersApp.Accounts())
+
+	jobRegistry := jobs.NewRegistry()
+	if opts.RegisterJobs != nil {
+		opts.RegisterJobs(jobRegistry.Register)
+	}
+	usersApp.RegisterJobs(jobRegistry.Register)
+	jobClient, err := jobs.NewInsertClient(h.pool, jobRegistry)
+	if err != nil {
+		return nil, fmt.Errorf("create insert-only job client: %w", err)
+	}
+	usersApp.SetJobs(jobClient)
+	h.jobs = jobClient
 
 	router := chi.NewRouter()
 	router.NotFound(hostNotFound)

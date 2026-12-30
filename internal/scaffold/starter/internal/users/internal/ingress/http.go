@@ -16,6 +16,7 @@ import (
 	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress/api"
+	"example.com/you/framework/telemetry"
 )
 
 // Config configures the users HTTP ingress middleware.
@@ -176,6 +177,50 @@ func (h *HTTP) DeleteMe(
 		return nil, err
 	}
 	return api.DeleteMe204Response{}, nil
+}
+
+// CreateExport requests an asynchronous snapshot of the authenticated profile.
+func (h *HTTP) CreateExport(
+	ctx context.Context,
+	_ api.CreateExportRequestObject,
+) (api.CreateExportResponseObject, error) {
+	actor, err := identity.FromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	export, err := h.users.RequestExport(ctx, actor, telemetry.RequestIDFromContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return api.CreateExport202JSONResponse(toAPIExport(export)), nil
+}
+
+// GetExport reads one export owned by the authenticated user.
+func (h *HTTP) GetExport(
+	ctx context.Context,
+	request api.GetExportRequestObject,
+) (api.GetExportResponseObject, error) {
+	actor, err := identity.FromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	export, err := h.users.GetExport(ctx, actor, request.ExportId)
+	if err != nil {
+		return nil, err
+	}
+	return api.GetExport200JSONResponse(toAPIExport(export)), nil
+}
+
+func toAPIExport(export domain.Export) api.Export {
+	result := api.Export{
+		Id:     export.ID,
+		Status: api.ExportStatus(export.Status),
+	}
+	if export.Profile != nil {
+		profile := toAPIProfile(*export.Profile)
+		result.Profile = &profile
+	}
+	return result
 }
 
 func toAPIProfile(profile domain.Profile) api.Profile {

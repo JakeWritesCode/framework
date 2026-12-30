@@ -27,6 +27,7 @@ import (
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress/api"
+	"example.com/you/framework/jobs"
 	"example.com/you/framework/outbox"
 	"example.com/you/framework/problem"
 	"example.com/you/framework/telemetry"
@@ -118,6 +119,13 @@ func withUsersConfig(t *testing.T, mutateConfig func(*Config), fn func(*fixture)
 		if err != nil {
 			t.Fatalf("create users app: %v", err)
 		}
+		jobRegistry := jobs.NewRegistry()
+		app.RegisterJobs(jobRegistry.Register)
+		jobClient, err := jobs.NewInsertClient(db.Pool, jobRegistry)
+		if err != nil {
+			t.Fatalf("create insert-only job client: %v", err)
+		}
+		app.SetJobs(jobClient)
 		authService.SetAccounts(app.Accounts())
 		accessTokens.SetAccounts(app.Accounts())
 
@@ -2716,6 +2724,321 @@ func TestThrottledDeleteReturnsContractProblem(t *testing.T) {
 		}
 		if got := profileDisplayName(t, f, f.actor.UserID); got != "Ada Lovelace" {
 			t.Fatalf("unavailable outbox DELETE changed profile to %q", got)
+		}
+	})
+}
+
+func exportRequest(
+	t *testing.T,
+	f *fixture,
+	method string,
+	path string,
+	token string,
+	requestID string,
+) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, f.baseURL+path, nil)
+	if err != nil {
+		t.Fatalf("build %s %s: %v", method, path, err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if requestID != "" {
+		req.Header.Set(telemetry.RequestIDHeader, requestID)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read %s %s response: %v", method, path, err)
+	}
+	return resp, body
+}
+
+func waitForUsersTest(t *testing.T, description string, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if check() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", description)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestExportRequestPendingAndWorkerCompletion(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		other := identity.Actor{UserID: "22222222-2222-4222-8222-222222222222"}
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		f.SeedProfile(t, other, "Grace Hopper")
+		writeToken := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+		readToken := f.apiToken(t, f.actor.UserID, identity.APIScopeProfileRead)
+		otherReadToken := f.apiToken(t, other.UserID, identity.APIScopeProfileRead)
+
+		resp, body := exportRequest(
+			t, f, http.MethodPost, "/v1/users/me/exports", writeToken, "export-request-1",
+		)
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("POST export status = %d, want 202: %s", resp.StatusCode, body)
+		}
+		if got := resp.Header.Get(telemetry.RequestIDHeader); got != "export-request-1" {
+			t.Fatalf("POST export request ID = %q, want export-request-1", got)
+		}
+		var accepted api.Export
+		if err := json.Unmarshal(body, &accepted); err != nil {
+			t.Fatalf("decode accepted export: %v", err)
+		}
+		if accepted.Id == "" || accepted.Status != api.Pending || accepted.Profile != nil {
+			t.Fatalf("accepted export = %+v, want pending with opaque id and no profile", accepted)
+		}
+
+		var status string
+		if err := f.pool.QueryRow(
+			context.Background(),
+			"SELECT status FROM user_exports WHERE id = $1::uuid",
+			accepted.Id,
+		).Scan(&status); err != nil {
+			t.Fatalf("read pending export row: %v", err)
+		}
+		if status != domain.ExportStatusPending {
+			t.Fatalf("stored export status = %q, want pending", status)
+		}
+		var argsJSON string
+		if err := f.pool.QueryRow(
+			context.Background(),
+			"SELECT args::text FROM river_job WHERE kind = 'users.export'",
+		).Scan(&argsJSON); err != nil {
+			t.Fatalf("read export job args: %v", err)
+		}
+		var args map[string]any
+		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+			t.Fatalf("decode export job args: %v", err)
+		}
+		if len(args) != 2 || args["export_id"] != accepted.Id || args["correlation_id"] != "export-request-1" {
+			t.Fatalf("export job args = %v, want only export_id and correlation_id", args)
+		}
+
+		getResp, getBody := exportRequest(
+			t, f, http.MethodGet, "/v1/users/me/exports/"+accepted.Id, readToken, "",
+		)
+		if getResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET pending export status = %d, want 200: %s", getResp.StatusCode, getBody)
+		}
+		var pending api.Export
+		if err := json.Unmarshal(getBody, &pending); err != nil {
+			t.Fatalf("decode pending export: %v", err)
+		}
+		if pending.Status != api.Pending || pending.Profile != nil {
+			t.Fatalf("pending export = %+v, want pending with no profile", pending)
+		}
+
+		otherResp, otherBody := exportRequest(
+			t, f, http.MethodGet, "/v1/users/me/exports/"+accepted.Id, otherReadToken, "",
+		)
+		if otherResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("other user GET export status = %d, want 404: %s", otherResp.StatusCode, otherBody)
+		}
+
+		jobRegistry := jobs.NewRegistry()
+		f.app.RegisterJobs(jobRegistry.Register)
+		worker, err := jobs.NewClient(f.pool, jobRegistry, nil, nil)
+		if err != nil {
+			t.Fatalf("create running job client: %v", err)
+		}
+		if err := worker.Start(context.WithoutCancel(context.Background())); err != nil {
+			t.Fatalf("start job client: %v", err)
+		}
+		t.Cleanup(func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = worker.Stop(stopCtx)
+		})
+
+		waitForUsersTest(t, "export ready", func() bool {
+			resp, body := exportRequest(
+				t, f, http.MethodGet, "/v1/users/me/exports/"+accepted.Id, readToken, "",
+			)
+			if resp.StatusCode != http.StatusOK {
+				return false
+			}
+			var export api.Export
+			return json.Unmarshal(body, &export) == nil && export.Status == api.Ready
+		})
+		finalResp, finalBody := exportRequest(
+			t, f, http.MethodGet, "/v1/users/me/exports/"+accepted.Id, readToken, "",
+		)
+		if finalResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET ready export status = %d, want 200: %s", finalResp.StatusCode, finalBody)
+		}
+		var ready api.Export
+		if err := json.Unmarshal(finalBody, &ready); err != nil {
+			t.Fatalf("decode ready export: %v", err)
+		}
+		if ready.Profile == nil || ready.Profile.Id != f.actor.UserID ||
+			ready.Profile.Name == nil || *ready.Profile.Name != "Ada Lovelace" {
+			t.Fatalf("ready export profile = %+v, want seeded profile", ready.Profile)
+		}
+		var completedAt time.Time
+		if err := f.pool.QueryRow(
+			context.Background(),
+			"SELECT completed_at FROM user_exports WHERE id = $1::uuid",
+			accepted.Id,
+		).Scan(&completedAt); err != nil {
+			t.Fatalf("read completed_at: %v", err)
+		}
+		if err := f.service.CompleteExport(context.Background(), accepted.Id); err != nil {
+			t.Fatalf("repeat CompleteExport: %v", err)
+		}
+		var again time.Time
+		var exportRows int
+		if err := f.pool.QueryRow(
+			context.Background(),
+			"SELECT completed_at, (SELECT count(*) FROM user_exports) FROM user_exports WHERE id = $1::uuid",
+			accepted.Id,
+		).Scan(&again, &exportRows); err != nil {
+			t.Fatalf("read repeated export result: %v", err)
+		}
+		if exportRows != 1 || !again.Equal(completedAt) {
+			t.Fatalf("repeated execution changed result: rows=%d completed=%s want %s", exportRows, again, completedAt)
+		}
+	})
+}
+
+func TestExportDeletionWhileQueuedAndExpiryCleanup(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		other := identity.Actor{UserID: "22222222-2222-4222-8222-222222222222"}
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		f.SeedProfile(t, other, "Grace Hopper")
+		writeToken := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+		otherWriteToken := f.apiWriteToken(t, other.UserID, identity.APIScopeProfileWrite)
+		otherReadToken := f.apiToken(t, other.UserID, identity.APIScopeProfileRead)
+
+		resp, body := exportRequest(
+			t, f, http.MethodPost, "/v1/users/me/exports", writeToken, "delete-queued-export",
+		)
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("POST export status = %d, want 202: %s", resp.StatusCode, body)
+		}
+		var queued api.Export
+		if err := json.Unmarshal(body, &queued); err != nil {
+			t.Fatalf("decode queued export: %v", err)
+		}
+		deleteResp, deleteBody := deleteProfileRequest(
+			t, f, writeToken, nil, "", "delete-with-queued-export",
+		)
+		if deleteResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("DELETE account status = %d, want 204: %s", deleteResp.StatusCode, deleteBody)
+		}
+
+		jobRegistry := jobs.NewRegistry()
+		f.app.RegisterJobs(jobRegistry.Register)
+		worker, err := jobs.NewClient(f.pool, jobRegistry, nil, nil)
+		if err != nil {
+			t.Fatalf("create running job client: %v", err)
+		}
+		if err := worker.Start(context.WithoutCancel(context.Background())); err != nil {
+			t.Fatalf("start job client: %v", err)
+		}
+		stopped := false
+		t.Cleanup(func() {
+			if stopped {
+				return
+			}
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = worker.Stop(stopCtx)
+		})
+		waitForUsersTest(t, "queued export for deleted account completes safely", func() bool {
+			var state string
+			err := f.pool.QueryRow(
+				context.Background(),
+				`SELECT state::text FROM river_job
+				 WHERE kind = 'users.export' AND args->>'export_id' = $1`,
+				queued.Id,
+			).Scan(&state)
+			return err == nil && state == "completed"
+		})
+		var deletedRows int
+		if err := f.pool.QueryRow(
+			context.Background(),
+			"SELECT count(*) FROM user_exports WHERE id = $1::uuid",
+			queued.Id,
+		).Scan(&deletedRows); err != nil {
+			t.Fatalf("count deleted queued export: %v", err)
+		}
+		if deletedRows != 0 {
+			t.Fatalf("queued export rows after account deletion = %d, want 0", deletedRows)
+		}
+
+		exportIDs := make([]string, 0, 2)
+		for range 2 {
+			resp, body := exportRequest(
+				t, f, http.MethodPost, "/v1/users/me/exports", otherWriteToken, "expiring-export",
+			)
+			if resp.StatusCode != http.StatusAccepted {
+				t.Fatalf("POST expiring export status = %d, want 202: %s", resp.StatusCode, body)
+			}
+			var accepted api.Export
+			if err := json.Unmarshal(body, &accepted); err != nil {
+				t.Fatalf("decode expiring export: %v", err)
+			}
+			exportIDs = append(exportIDs, accepted.Id)
+		}
+		for _, id := range exportIDs {
+			waitForUsersTest(t, "expiring export ready", func() bool {
+				var status string
+				err := f.pool.QueryRow(
+					context.Background(),
+					"SELECT status FROM user_exports WHERE id = $1::uuid",
+					id,
+				).Scan(&status)
+				return err == nil && status == domain.ExportStatusReady
+			})
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := worker.Stop(stopCtx); err != nil {
+			cancel()
+			t.Fatalf("stop job client: %v", err)
+		}
+		cancel()
+		stopped = true
+
+		for _, id := range exportIDs {
+			f.Exec(t, "UPDATE user_exports SET expires_at = now() - interval '1 hour' WHERE id = '"+id+"'")
+			resp, body := exportRequest(
+				t, f, http.MethodGet, "/v1/users/me/exports/"+id, otherReadToken, "",
+			)
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("GET expired export status = %d, want 404: %s", resp.StatusCode, body)
+			}
+		}
+		deleted, err := f.service.DeleteExpiredExports(context.Background(), time.Now().UTC())
+		if err != nil {
+			t.Fatalf("first cleanup: %v", err)
+		}
+		if deleted != 2 {
+			t.Fatalf("first cleanup deleted = %d, want 2", deleted)
+		}
+		again, err := f.service.DeleteExpiredExports(context.Background(), time.Now().UTC())
+		if err != nil {
+			t.Fatalf("repeat cleanup: %v", err)
+		}
+		if again != 0 {
+			t.Fatalf("repeat cleanup deleted = %d, want 0", again)
+		}
+		var remaining int
+		if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM user_exports").Scan(&remaining); err != nil {
+			t.Fatalf("count remaining exports: %v", err)
+		}
+		if remaining != 0 {
+			t.Fatalf("remaining exports after cleanup = %d, want 0", remaining)
 		}
 	})
 }

@@ -185,6 +185,7 @@ func TestPlanAddUsersAllocatesNextMigrationNumbersAndSkipsHostFiles(t *testing.T
 		"internal/db/migrations/00005_progress.sql",
 		"internal/db/migrations/00006_outbox_transport_retries.sql",
 		"internal/db/migrations/00007_river.sql",
+		"internal/db/migrations/00008_user_exports.sql",
 	}
 	if len(migrations) != len(wantMigrations) {
 		t.Fatalf("migrations = %+v, want %d entries", migrations, len(wantMigrations))
@@ -244,7 +245,7 @@ func TestPlanAddUsersUsesFirstNumbersWhenProjectHasNoMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan add users: %v", err)
 	}
-	if len(migrations) != 6 || migrations[0].Target != "internal/db/migrations/00001_users.sql" {
+	if len(migrations) != 7 || migrations[0].Target != "internal/db/migrations/00001_users.sql" {
 		t.Fatalf("migrations = %+v, want starting at 00001_users.sql", migrations)
 	}
 	if err := applyMigrationPackage(root, "example.com/fresh", files, int64(len(migrations)), starterUsersRequiredTables); err != nil {

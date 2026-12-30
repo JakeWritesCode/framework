@@ -131,7 +131,9 @@ func (h *HTTP) requestDeadline(next http.Handler) http.Handler {
 
 func (h *HTTP) throttleWrites(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if (r.Method != http.MethodPatch && r.Method != http.MethodDelete) || r.URL.Path != "/v1/users/me" {
+		isWrite := r.Method == http.MethodPatch || r.Method == http.MethodDelete ||
+			(r.Method == http.MethodPost && r.URL.Path == "/v1/users/me/exports")
+		if !isWrite || (r.URL.Path != "/v1/users/me" && r.URL.Path != "/v1/users/me/exports") {
 			next.ServeHTTP(w, r)
 			return
 		}

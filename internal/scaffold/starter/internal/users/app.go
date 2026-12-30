@@ -15,6 +15,7 @@ import (
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/store"
+	"example.com/you/framework/jobs"
 	"example.com/you/framework/outbox"
 )
 
@@ -26,11 +27,13 @@ type Config struct {
 	WriteRateBurst    int
 	WriteRateInterval time.Duration
 	Outbox            outbox.Config
+	Jobs              *jobs.Client
 }
 
 // App assembles the users store, domain and ingress.
 type App struct {
 	users    *domain.Service
+	store    *store.Store
 	handlers *ingress.HTTP
 }
 
@@ -44,7 +47,10 @@ func New(pool *pgxpool.Pool, cfg Config) (*App, error) {
 		return nil, fmt.Errorf("users: %w", err)
 	}
 	repo := store.New(pool, outboxConfig)
-	service := domain.New(repo, repo, domain.NewPolicy())
+	if cfg.Jobs != nil {
+		repo.SetJobs(cfg.Jobs)
+	}
+	service := domain.New(repo, repo, repo, domain.NewPolicy())
 	handlers, err := ingress.New(service, ingress.Config{
 		Credentials:       cfg.Credentials,
 		MaxBodyBytes:      cfg.MaxBodyBytes,
@@ -55,7 +61,15 @@ func New(pool *pgxpool.Pool, cfg Config) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("users: %w", err)
 	}
-	return &App{users: service, handlers: handlers}, nil
+	return &App{users: service, store: repo, handlers: handlers}, nil
+}
+
+// SetJobs attaches the host's insert-only River client for transactional jobs.
+func (a *App) SetJobs(client *jobs.Client) {
+	if a == nil || a.store == nil {
+		return
+	}
+	a.store.SetJobs(client)
 }
 
 // Routes mounts the users HTTP routes on the host router.
@@ -66,6 +80,11 @@ func (a *App) Routes(router chi.Router) {
 // RegisterTools registers the users tools on the host's shared MCP server.
 func (a *App) RegisterTools(server *mcp.Server) {
 	a.handlers.RegisterTools(server)
+}
+
+// RegisterJobs registers the users River workers, queue and periodic sweep.
+func (a *App) RegisterJobs(register jobs.Registrar) {
+	a.handlers.RegisterJobs(register)
 }
 
 // Accounts returns the local account policy for identity onboarding and sessions.

@@ -132,6 +132,7 @@ func TestGeneratedProjectFromLocalProxy(t *testing.T) {
 		t.Skip("FRAMEWORK_TEST_RABBIT_URL is not set; run make test-starter")
 	}
 	runProcessSplitScenario(t, ctx, projectDir, baseEnv, testURL.String(), rabbitURL)
+	runUserExportScenario(t, ctx, projectDir, baseEnv, testURL.String())
 
 	apiBefore, err := os.ReadFile(filepath.Join(projectDir, "internal/users/internal/ingress/api/api.gen.go"))
 	if err != nil {
@@ -246,6 +247,7 @@ func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
 		"internal/db/migrations/00001_users.sql",
 		"internal/db/migrations/00004_progress.sql",
 		"internal/db/migrations/00006_river.sql",
+		"internal/db/migrations/00007_user_exports.sql",
 		"compose.yaml",
 		".env.example",
 		".gitignore",
@@ -267,10 +269,10 @@ func assertMigratedSchema(t *testing.T, ctx context.Context, dsn string) {
 	if err := conn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
 		t.Fatalf("read goose version: %v", err)
 	}
-	if version < 6 {
-		t.Fatalf("goose version = %d, want at least 6", version)
+	if version < 7 {
+		t.Fatalf("goose version = %d, want at least 7", version)
 	}
-	for _, table := range []string{"profiles", "identity_bindings", "sessions", "outbox_events", "progress", "river_job", "river_queue"} {
+	for _, table := range []string{"profiles", "identity_bindings", "sessions", "outbox_events", "progress", "river_job", "river_queue", "user_exports"} {
 		var exists bool
 		if err := conn.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", table).Scan(&exists); err != nil {
 			t.Fatalf("check table %s: %v", table, err)
@@ -512,6 +514,8 @@ func TestAddUsersToExistingModulePreservesDataAndConflicts(t *testing.T) {
 		"services.Access.SetAccounts(usersApp.Accounts())",
 		"usersApp.Routes(router)",
 		"usersApp.RegisterTools(mcpServer)",
+		"jobs.NewInsertClient(pool, jobRegistry)",
+		"usersApp.SetJobs(jobClient)",
 		"migrations.Up(ctx, pool)",
 		"migrations.Ready(ctx, pool)",
 		"internal/db/migrations/00002_users.sql",
@@ -538,7 +542,7 @@ func TestAddUsersToExistingModulePreservesDataAndConflicts(t *testing.T) {
 			t.Errorf("added file %s content mismatch", relative)
 		}
 	}
-	for _, migrationName := range []string{"00002_users.sql", "00003_sessions.sql", "00004_outbox.sql", "00005_progress.sql", "00006_outbox_transport_retries.sql", "00007_river.sql"} {
+	for _, migrationName := range []string{"00002_users.sql", "00003_sessions.sql", "00004_outbox.sql", "00005_progress.sql", "00006_outbox_transport_retries.sql", "00007_river.sql", "00008_user_exports.sql"} {
 		path := filepath.Join(migrationsDir, migrationName)
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("allocated migration %s missing: %v", migrationName, err)
@@ -611,8 +615,8 @@ func main() {
 	if err := pool.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 7 {
-		t.Fatalf("schema version after add users migration = %d, want 7", version)
+	if version != 8 {
+		t.Fatalf("schema version after add users migration = %d, want 8", version)
 	}
 	assertMigratedSchema(t, ctx, testURL.String())
 
@@ -795,7 +799,7 @@ func runStartAppScenario(
 		`return nil, fmt.Errorf("create invoices app: %w", err)`,
 		"invoicesApp.Routes(router)",
 		"invoicesApp.RegisterTools(mcpServer)",
-		"internal/db/migrations/00007_invoices.sql",
+		"internal/db/migrations/00008_invoices.sql",
 	} {
 		if !strings.Contains(startOutput, want) {
 			t.Errorf("startapp output missing %q:\n%s", want, startOutput)
@@ -813,7 +817,7 @@ func runStartAppScenario(
 		"internal/invoices/openapi.yaml",
 		"internal/invoices/events/events.go",
 		"internal/invoices/invoices_test.go",
-		"internal/db/migrations/00007_invoices.sql",
+		"internal/db/migrations/00008_invoices.sql",
 	} {
 		if _, err := os.Stat(filepath.Join(projectDir, filepath.FromSlash(required))); err != nil {
 			t.Errorf("startapp did not create %s: %v", required, err)
@@ -850,7 +854,7 @@ func runStartAppScenario(
 		t.Fatal("regenerating blank app OpenAPI bindings changed api.gen.go")
 	}
 
-	migrationPath := filepath.Join(projectDir, "internal", "db", "migrations", "00007_invoices.sql")
+	migrationPath := filepath.Join(projectDir, "internal", "db", "migrations", "00008_invoices.sql")
 	filledMigration := `-- +goose Up
 CREATE TABLE invoices (
     id text PRIMARY KEY,
@@ -1188,8 +1192,8 @@ func TestInvoiceHTTPAndMCPReturnSameRow(t *testing.T) {
 	if err := migrationConn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&schemaVersion); err != nil {
 		t.Fatalf("read schema version after startapp migration: %v", err)
 	}
-	if schemaVersion != 7 {
-		t.Fatalf("schema version after invoices migration = %d, want 7", schemaVersion)
+	if schemaVersion != 8 {
+		t.Fatalf("schema version after invoices migration = %d, want 8", schemaVersion)
 	}
 
 	runTestCommand(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "./...")
@@ -1358,7 +1362,7 @@ func TestMigrationReadinessAndMigrationPackageContract(t *testing.T) {
 		t.Fatalf("orders readiness after migrate = %q", output)
 	}
 
-	// Adding users after an existing version 6 derives version 12 and all
+	// Adding users after an existing version 6 derives version 13 and all
 	// users table requirements.
 	existingDir, err := os.MkdirTemp("", "framework-existing6-")
 	if err != nil {
@@ -1388,7 +1392,7 @@ DROP TABLE legacy_notes;
 		t.Fatalf("read existing6 migration helper: %v", err)
 	}
 	for _, want := range []string{
-		"const RequiredVersion int64 = 12",
+		"const RequiredVersion int64 = 13",
 		"to_regclass('profiles') IS NOT NULL",
 		"to_regclass('identity_bindings') IS NOT NULL",
 		"to_regclass('sessions') IS NOT NULL",
@@ -1402,6 +1406,7 @@ DROP TABLE legacy_notes;
 	for _, migrationName := range []string{
 		"00007_users.sql", "00008_sessions.sql", "00009_outbox.sql",
 		"00010_progress.sql", "00011_outbox_transport_retries.sql", "00012_river.sql",
+		"00013_user_exports.sql",
 	} {
 		if _, err := os.Stat(filepath.Join(existingMigrations, migrationName)); err != nil {
 			t.Errorf("existing6 missing allocated migration %s: %v", migrationName, err)
@@ -1424,8 +1429,8 @@ DROP TABLE legacy_notes;
 	if err := conn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
 		t.Fatalf("read existing6 schema version: %v", err)
 	}
-	if version != 12 {
-		t.Fatalf("existing6 schema version = %d, want 12", version)
+	if version != 13 {
+		t.Fatalf("existing6 schema version = %d, want 13", version)
 	}
 	var legacyExists bool
 	if err := conn.QueryRow(ctx, "SELECT to_regclass('legacy_notes') IS NOT NULL").Scan(&legacyExists); err != nil {
@@ -2021,5 +2026,382 @@ func runProcessSplitScenario(t *testing.T, ctx context.Context, projectDir strin
 	}
 	if err := api.stop(); err != nil {
 		t.Fatalf("stop API: %v", err)
+	}
+}
+
+func runUserExportScenario(t *testing.T, ctx context.Context, projectDir string, baseEnv []string, testURL string) {
+	t.Helper()
+	provider := authtest.New("g17-web", "g17-web-secret")
+	t.Cleanup(provider.Close)
+	suffix := randomSuffix(t)
+	serviceName := "g17-service"
+	apiAudience := "https://api.g17.test/v1"
+	correlationID := "g17-export-req-" + suffix
+	userA := "99999999-9999-4999-8999-999999999991"
+	userB := "99999999-9999-4999-8999-999999999992"
+
+	binary := filepath.Join(t.TempDir(), "server")
+	build := exec.CommandContext(ctx, "go", "build", "-o", binary, "./cmd/server")
+	build.Dir = projectDir
+	build.Env = baseEnv
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build generated server for export scenario: %v\n%s", err, output)
+	}
+
+	apiAddr := freeLoopbackAddr(t)
+	apiAdminAddr := freeLoopbackAddr(t)
+	apiEnv := commandEnv(map[string]string{
+		"PATH":                     os.Getenv("PATH"),
+		"DATABASE_URL":             testURL,
+		"HTTP_ADDR":                apiAddr,
+		"ADMIN_ADDR":               apiAdminAddr,
+		"API_AUDIENCE":             apiAudience,
+		"API_ALLOWED_CLIENTS":      "g17-api-client",
+		"MCP_ISSUER":               provider.Issuer,
+		"MCP_RESOURCE":             "https://mcp.g17.test/mcp",
+		"MCP_ALLOWED_CLIENTS":      "g17-mcp-client",
+		"AUTH_ISSUER":              provider.Issuer,
+		"AUTH_CLIENT_ID":           provider.ClientID,
+		"AUTH_CLIENT_SECRET":       provider.ClientSecret,
+		"AUTH_REDIRECT_URL":        "http://127.0.0.1/auth/callback",
+		"AUTH_LOGOUT_REDIRECT_URL": "http://127.0.0.1/",
+		"AUTH_COOKIE_SECURE":       "false",
+		"AUTH_HTTP_TIMEOUT":        "2s",
+		"OUTBOX_RELAY_INTERVAL":    "50ms",
+		"OUTBOX_BASE_BACKOFF":      "50ms",
+		"OUTBOX_MAX_BACKOFF":       "200ms",
+		"OUTBOX_PUBLISH_TIMEOUT":   "2s",
+		"SHUTDOWN_TIMEOUT":         "5s",
+		"SERVICE_NAME":             serviceName,
+		"APP_VERSION":              "g17",
+		"ENVIRONMENT":              "test",
+		"LOG_LEVEL":                "info",
+		"LOG_FORMAT":               "json",
+	})
+	api := startGeneratedProcess(t, projectDir, binary, "serve", apiEnv, "g17-api")
+	client := &http.Client{Timeout: 3 * time.Second}
+	waitForIntegration(t, "export API ready", 10*time.Second, func() bool {
+		resp, err := client.Get("http://" + apiAddr + "/readyz")
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	})
+
+	conn, err := pgx.Connect(ctx, testURL)
+	if err != nil {
+		t.Fatalf("connect export database: %v", err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	if _, err := conn.Exec(ctx,
+		"INSERT INTO profiles (id, display_name) VALUES ($1::uuid, 'Ada Export'), ($2::uuid, 'Grace Export')",
+		userA, userB,
+	); err != nil {
+		t.Fatalf("seed export profiles: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		"INSERT INTO identity_bindings (issuer, subject, user_id) VALUES ($1, 'g17-a', $2::uuid), ($1, 'g17-b', $3::uuid)",
+		provider.Issuer, userA, userB,
+	); err != nil {
+		t.Fatalf("seed export bindings: %v", err)
+	}
+	tokenAWrite := provider.MintAccessToken(
+		"g17-a", "g17-api-client", apiAudience,
+		[]string{identity.APIScopeProfileWrite}, time.Now().Add(time.Hour),
+	)
+	tokenARead := provider.MintAccessToken(
+		"g17-a", "g17-api-client", apiAudience,
+		[]string{identity.APIScopeProfileRead}, time.Now().Add(time.Hour),
+	)
+	tokenBRead := provider.MintAccessToken(
+		"g17-b", "g17-api-client", apiAudience,
+		[]string{identity.APIScopeProfileRead}, time.Now().Add(time.Hour),
+	)
+	tokenBWrite := provider.MintAccessToken(
+		"g17-b", "g17-api-client", apiAudience,
+		[]string{identity.APIScopeProfileWrite}, time.Now().Add(time.Hour),
+	)
+
+	exportHTTP := func(method, path, token, requestID string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, "http://"+apiAddr+path, nil)
+		if err != nil {
+			t.Fatalf("build %s %s: %v", method, path, err)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if requestID != "" {
+			req.Header.Set(telemetry.RequestIDHeader, requestID)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read %s %s: %v", method, path, err)
+		}
+		return resp, body
+	}
+
+	resp, body := exportHTTP(http.MethodPost, "/v1/users/me/exports", tokenAWrite, correlationID)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST export status = %d, want 202: %s", resp.StatusCode, body)
+	}
+	var accepted struct {
+		ID      string `json:"id"`
+		Status  string `json:"status"`
+		Profile *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"profile"`
+	}
+	if err := json.Unmarshal(body, &accepted); err != nil {
+		t.Fatalf("decode accepted export: %v", err)
+	}
+	if accepted.ID == "" || accepted.Status != "pending" || accepted.Profile != nil {
+		t.Fatalf("accepted export = %+v", accepted)
+	}
+	var storedStatus string
+	if err := conn.QueryRow(ctx,
+		"SELECT status FROM user_exports WHERE id = $1::uuid", accepted.ID,
+	).Scan(&storedStatus); err != nil {
+		t.Fatalf("read pending export: %v", err)
+	}
+	if storedStatus != "pending" {
+		t.Fatalf("stored export status = %q, want pending", storedStatus)
+	}
+	var jobArgs string
+	if err := conn.QueryRow(ctx,
+		"SELECT args::text FROM river_job WHERE kind = 'users.export' AND args->>'export_id' = $1",
+		accepted.ID,
+	).Scan(&jobArgs); err != nil {
+		t.Fatalf("read export job args: %v", err)
+	}
+	var argsMap map[string]any
+	if err := json.Unmarshal([]byte(jobArgs), &argsMap); err != nil {
+		t.Fatalf("decode export job args: %v", err)
+	}
+	if len(argsMap) != 2 || argsMap["export_id"] != accepted.ID || argsMap["correlation_id"] != correlationID {
+		t.Fatalf("export job args = %v, want only export_id and correlation_id", argsMap)
+	}
+
+	pendingResp, pendingBody := exportHTTP(http.MethodGet, "/v1/users/me/exports/"+accepted.ID, tokenARead, "")
+	if pendingResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET pending export status = %d: %s", pendingResp.StatusCode, pendingBody)
+	}
+	var pendingExport struct {
+		ID      string `json:"id"`
+		Status  string `json:"status"`
+		Profile *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"profile"`
+	}
+	if err := json.Unmarshal(pendingBody, &pendingExport); err != nil {
+		t.Fatalf("decode pending export: %v", err)
+	}
+	if pendingExport.Status != "pending" || pendingExport.Profile != nil {
+		t.Fatalf("pending export = %+v", pendingExport)
+	}
+	otherResp, _ := exportHTTP(http.MethodGet, "/v1/users/me/exports/"+accepted.ID, tokenBRead, "")
+	if otherResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("other user GET export status = %d, want 404", otherResp.StatusCode)
+	}
+
+	workerAdminAddr := freeLoopbackAddr(t)
+	workerEnv := commandEnv(map[string]string{
+		"PATH":                      os.Getenv("PATH"),
+		"DATABASE_URL":              testURL,
+		"WORKER_DATABASE_MAX_CONNS": "2",
+		"WORKER_ADMIN_ADDR":         workerAdminAddr,
+		"SHUTDOWN_TIMEOUT":          "5s",
+		"SERVICE_NAME":              serviceName,
+		"APP_VERSION":               "g17",
+		"ENVIRONMENT":               "test",
+		"LOG_LEVEL":                 "info",
+		"LOG_FORMAT":                "json",
+	})
+	worker := startGeneratedProcess(t, projectDir, binary, "worker", workerEnv, "g17-worker")
+	waitForIntegration(t, "export worker ready", 10*time.Second, func() bool {
+		resp, err := client.Get("http://" + workerAdminAddr + "/readyz")
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	})
+	waitForIntegration(t, "export ready after worker start", 10*time.Second, func() bool {
+		resp, body := exportHTTP(http.MethodGet, "/v1/users/me/exports/"+accepted.ID, tokenARead, "")
+		return resp.StatusCode == http.StatusOK &&
+			json.Unmarshal(body, &pendingExport) == nil && pendingExport.Status == "ready"
+	})
+	readyResp, readyBody := exportHTTP(http.MethodGet, "/v1/users/me/exports/"+accepted.ID, tokenARead, "")
+	if readyResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET ready export status = %d: %s", readyResp.StatusCode, readyBody)
+	}
+	var readyExport struct {
+		ID      string `json:"id"`
+		Status  string `json:"status"`
+		Profile *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"profile"`
+	}
+	if err := json.Unmarshal(readyBody, &readyExport); err != nil {
+		t.Fatalf("decode ready export: %v", err)
+	}
+	if readyExport.Profile == nil || readyExport.Profile.ID != userA || readyExport.Profile.Name != "Ada Export" {
+		t.Fatalf("ready export profile = %+v, want seeded profile", readyExport.Profile)
+	}
+	waitForIntegration(t, "worker export log correlated with request", 10*time.Second, func() bool {
+		return findGeneratedLog(worker.logs(), func(record map[string]any) bool {
+			return record["msg"] == "river job completed" &&
+				record["role"] == "worker" &&
+				record["job_kind"] == "users.export" &&
+				record["correlation_id"] == correlationID &&
+				record["outcome"] == "ok"
+		}) != nil
+	})
+	waitForIntegration(t, "API export request log correlated with worker", 10*time.Second, func() bool {
+		return findGeneratedLog(api.logs(), func(record map[string]any) bool {
+			return record["msg"] == "http request completed" &&
+				record["role"] == "api" &&
+				record["correlation_id"] == correlationID &&
+				record["route"] == "/v1/users/me/exports"
+		}) != nil
+	})
+
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO river_job (kind, args, queue, max_attempts)
+		 VALUES ('users.export', $1::jsonb, 'users', 3)`,
+		fmt.Sprintf(`{"export_id":%q,"correlation_id":"g17-export-repeat"}`, accepted.ID),
+	); err != nil {
+		t.Fatalf("insert duplicate export job: %v", err)
+	}
+	waitForIntegration(t, "repeated export execution completed", 10*time.Second, func() bool {
+		var completed int
+		err := conn.QueryRow(ctx,
+			`SELECT count(*) FROM river_job
+			 WHERE kind = 'users.export'
+			   AND args->>'export_id' = $1
+			   AND state = 'completed'`,
+			accepted.ID,
+		).Scan(&completed)
+		return err == nil && completed == 2
+	})
+	var exportRows int
+	if err := conn.QueryRow(ctx,
+		"SELECT count(*) FROM user_exports WHERE id = $1::uuid", accepted.ID,
+	).Scan(&exportRows); err != nil {
+		t.Fatalf("count repeated export rows: %v", err)
+	}
+	if exportRows != 1 {
+		t.Fatalf("rows after repeated execution = %d, want 1", exportRows)
+	}
+
+	if err := worker.stop(); err != nil {
+		t.Fatalf("stop export worker: %v", err)
+	}
+	deleteQueuedResp, deleteQueuedBody := exportHTTP(http.MethodPost, "/v1/users/me/exports", tokenAWrite, "g17-delete-queued")
+	if deleteQueuedResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST export before deletion status = %d: %s", deleteQueuedResp.StatusCode, deleteQueuedBody)
+	}
+	var deleteQueued struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(deleteQueuedBody, &deleteQueued); err != nil {
+		t.Fatalf("decode queued deletion export: %v", err)
+	}
+	deleteResp, deleteBody := exportHTTP(http.MethodDelete, "/v1/users/me", tokenAWrite, "g17-delete-account")
+	if deleteResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE account status = %d: %s", deleteResp.StatusCode, deleteBody)
+	}
+	var rowsForA int
+	if err := conn.QueryRow(ctx,
+		"SELECT count(*) FROM user_exports WHERE user_id = $1::uuid", userA,
+	).Scan(&rowsForA); err != nil {
+		t.Fatalf("count exports after deletion: %v", err)
+	}
+	if rowsForA != 0 {
+		t.Fatalf("exports after account deletion = %d, want 0", rowsForA)
+	}
+	worker = startGeneratedProcess(t, projectDir, binary, "worker", workerEnv, "g17-worker-after-delete")
+	waitForIntegration(t, "queued export for deleted account completed", 10*time.Second, func() bool {
+		var state string
+		err := conn.QueryRow(ctx,
+			`SELECT state::text FROM river_job
+			 WHERE kind = 'users.export' AND args->>'export_id' = $1`,
+			deleteQueued.ID,
+		).Scan(&state)
+		return err == nil && state == "completed"
+	})
+	if err := conn.QueryRow(ctx,
+		"SELECT count(*) FROM user_exports WHERE user_id = $1::uuid", userA,
+	).Scan(&rowsForA); err != nil {
+		t.Fatalf("count exports after queued deletion job: %v", err)
+	}
+	if rowsForA != 0 {
+		t.Fatalf("exports after queued deletion job = %d, want 0", rowsForA)
+	}
+
+	expireResp, expireBody := exportHTTP(http.MethodPost, "/v1/users/me/exports", tokenBWrite, "g17-expiring")
+	if expireResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST expiring export status = %d: %s", expireResp.StatusCode, expireBody)
+	}
+	var expiring struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(expireBody, &expiring); err != nil {
+		t.Fatalf("decode expiring export: %v", err)
+	}
+	waitForIntegration(t, "expiring export ready", 10*time.Second, func() bool {
+		var status string
+		err := conn.QueryRow(ctx,
+			"SELECT status FROM user_exports WHERE id = $1::uuid", expiring.ID,
+		).Scan(&status)
+		return err == nil && status == "ready"
+	})
+	if err := worker.stop(); err != nil {
+		t.Fatalf("stop export worker before expiry: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		"UPDATE user_exports SET expires_at = now() - interval '1 hour' WHERE id = $1::uuid",
+		expiring.ID,
+	); err != nil {
+		t.Fatalf("expire export row: %v", err)
+	}
+	expiredResp, _ := exportHTTP(http.MethodGet, "/v1/users/me/exports/"+expiring.ID, tokenBRead, "")
+	if expiredResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET expired export status = %d, want 404", expiredResp.StatusCode)
+	}
+	worker = startGeneratedProcess(t, projectDir, binary, "worker", workerEnv, "g17-worker-sweep")
+	waitForIntegration(t, "missed schedule sweep removed expired export", 10*time.Second, func() bool {
+		var count int
+		err := conn.QueryRow(ctx,
+			"SELECT count(*) FROM user_exports WHERE id = $1::uuid", expiring.ID,
+		).Scan(&count)
+		return err == nil && count == 0
+	})
+	if err := worker.stop(); err != nil {
+		t.Fatalf("stop sweep worker: %v", err)
+	}
+	worker = startGeneratedProcess(t, projectDir, binary, "worker", workerEnv, "g17-worker-sweep-repeat")
+	waitForIntegration(t, "repeated sweep completed cleanly", 10*time.Second, func() bool {
+		return findGeneratedLog(worker.logs(), func(record map[string]any) bool {
+			return record["msg"] == "river job completed" &&
+				record["role"] == "worker" &&
+				record["job_kind"] == "users.export_sweep" &&
+				record["outcome"] == "ok"
+		}) != nil
+	})
+	if err := worker.stop(); err != nil {
+		t.Fatalf("stop repeated sweep worker: %v", err)
+	}
+	if err := api.stop(); err != nil {
+		t.Fatalf("stop export API: %v", err)
 	}
 }

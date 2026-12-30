@@ -23,6 +23,7 @@ import "embed"
 //go:embed starter/internal/db/migrations/00004_progress.sql
 //go:embed starter/internal/db/migrations/00005_outbox_transport_retries.sql
 //go:embed starter/internal/db/migrations/00006_river.sql
+//go:embed starter/internal/db/migrations/00007_user_exports.sql
 //go:embed starter/internal/db/migrations/migrations.go
 //go:embed starter/internal/progress/app.go
 //go:embed starter/internal/progress/delivery_test.go
@@ -32,16 +33,19 @@ import "embed"
 //go:embed starter/internal/users/events/users_deleted_v1_test.go
 //go:embed starter/internal/users/internal/domain/accounts.go
 //go:embed starter/internal/users/internal/domain/delete_test.go
+//go:embed starter/internal/users/internal/domain/export.go
 //go:embed starter/internal/users/internal/domain/profile.go
 //go:embed starter/internal/users/internal/ingress/api/api.gen.go
 //go:embed starter/internal/users/internal/ingress/api/api.go
 //go:embed starter/internal/users/internal/ingress/api/oapi-codegen.yaml
 //go:embed starter/internal/users/internal/ingress/auth_test.go
 //go:embed starter/internal/users/internal/ingress/http.go
+//go:embed starter/internal/users/internal/ingress/jobs.go
 //go:embed starter/internal/users/internal/ingress/mcp.go
 //go:embed starter/internal/users/internal/ingress/middleware.go
 //go:embed starter/internal/users/internal/ingress/problem.go
 //go:embed starter/internal/users/internal/store/accounts.go
+//go:embed starter/internal/users/internal/store/exports.go
 //go:embed starter/internal/users/internal/store/store.go
 //go:embed starter/internal/users/openapi.yaml
 //go:embed starter/internal/users/users_test.go
@@ -68,6 +72,7 @@ var starterManifest = []string{
 	"starter/internal/db/migrations/00004_progress.sql",
 	"starter/internal/db/migrations/00005_outbox_transport_retries.sql",
 	"starter/internal/db/migrations/00006_river.sql",
+	"starter/internal/db/migrations/00007_user_exports.sql",
 	"starter/internal/db/migrations/migrations.go",
 	"starter/internal/progress/app.go",
 	"starter/internal/progress/delivery_test.go",
@@ -77,16 +82,19 @@ var starterManifest = []string{
 	"starter/internal/users/events/users_deleted_v1_test.go",
 	"starter/internal/users/internal/domain/accounts.go",
 	"starter/internal/users/internal/domain/delete_test.go",
+	"starter/internal/users/internal/domain/export.go",
 	"starter/internal/users/internal/domain/profile.go",
 	"starter/internal/users/internal/ingress/api/api.gen.go",
 	"starter/internal/users/internal/ingress/api/api.go",
 	"starter/internal/users/internal/ingress/api/oapi-codegen.yaml",
 	"starter/internal/users/internal/ingress/auth_test.go",
 	"starter/internal/users/internal/ingress/http.go",
+	"starter/internal/users/internal/ingress/jobs.go",
 	"starter/internal/users/internal/ingress/mcp.go",
 	"starter/internal/users/internal/ingress/middleware.go",
 	"starter/internal/users/internal/ingress/problem.go",
 	"starter/internal/users/internal/store/accounts.go",
+	"starter/internal/users/internal/store/exports.go",
 	"starter/internal/users/internal/store/store.go",
 	"starter/internal/users/openapi.yaml",
 	"starter/internal/users/users_test.go",

@@ -33,6 +33,8 @@ func classifyError(err error) problem.Problem {
 		return problem.New(http.StatusForbidden, "Account deletion is not allowed.")
 	case errors.Is(err, domain.ErrConflict):
 		return problem.New(http.StatusConflict, "The profile could not be updated because of a conflict.")
+	case errors.Is(err, domain.ErrExportNotFound):
+		return problem.New(http.StatusNotFound, "The export was not found.")
 	case errors.Is(err, domain.ErrProfileNotFound):
 		return problem.New(http.StatusNotFound, "The profile was not found.")
 	default:

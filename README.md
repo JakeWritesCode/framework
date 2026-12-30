@@ -132,6 +132,7 @@ end-to-end progress delivery.
 
 - [Authentication](docs/auth.md)
 - [Add a field to a generated app](docs/guides/adding-a-field.md)
+- [Add background work to an app](docs/guides/background-jobs.md)
 - [Deploy Logto on Coolify](docs/auth/logto.md)
 - [Architecture decisions](docs/decisions/README.md)
 - [Split API and worker processes](docs/decisions/0004-api-worker-split.md)

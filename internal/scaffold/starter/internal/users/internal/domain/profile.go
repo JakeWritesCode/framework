@@ -58,16 +58,23 @@ type ProfileRepository interface {
 type Service struct {
 	profiles       ProfileRepository
 	accounts       AccountRepository
+	exports        ExportRepository
 	policy         OnboardingPolicy
 	deletionPolicy DeletionPolicy
 }
 
 // New creates a users domain service.
-func New(profiles ProfileRepository, accounts AccountRepository, policy OnboardingPolicy) *Service {
+func New(
+	profiles ProfileRepository,
+	accounts AccountRepository,
+	exports ExportRepository,
+	policy OnboardingPolicy,
+) *Service {
 	deletionPolicy, _ := policy.(DeletionPolicy)
 	return &Service{
 		profiles:       profiles,
 		accounts:       accounts,
+		exports:        exports,
 		policy:         policy,
 		deletionPolicy: deletionPolicy,
 	}

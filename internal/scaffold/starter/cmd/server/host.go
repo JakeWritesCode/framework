@@ -82,15 +82,6 @@ func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, e
 	}
 	cleanups = append(cleanups, pool.Close)
 
-	jobRegistry := jobs.NewRegistry()
-	if opts.RegisterJobs != nil {
-		opts.RegisterJobs(jobRegistry.Register)
-	}
-	jobClient, err := jobs.NewInsertClient(pool, jobRegistry)
-	if err != nil {
-		return nil, fmt.Errorf("create insert-only job client: %w", err)
-	}
-
 	httpListener, adminListener, closeListeners, err := openHostListeners(cfg, opts)
 	if err != nil {
 		return nil, err
@@ -143,7 +134,6 @@ func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, e
 		outbox:          relay,
 		outboxPublisher: publisher,
 		rabbit:          rabbitPublisher,
-		jobs:            jobClient,
 	}
 	router, err := h.buildRouter(ctx, opts, metrics.mcp)
 	if err != nil {

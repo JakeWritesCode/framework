@@ -18,6 +18,7 @@ import (
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
 	"example.com/you/framework/internal/scaffold/starter/internal/progress"
+	"example.com/you/framework/internal/scaffold/starter/internal/users"
 	"example.com/you/framework/jobs"
 	"example.com/you/framework/postgres"
 	"example.com/you/framework/rabbit"
@@ -111,6 +112,11 @@ func newWorker(ctx context.Context, cfg config.WorkerConfig, opts workerOptions)
 	if opts.RegisterJobs != nil {
 		opts.RegisterJobs(jobRegistry.Register)
 	}
+	usersApp, err := users.New(pool, users.Config{})
+	if err != nil {
+		return nil, fmt.Errorf("create worker users app: %w", err)
+	}
+	usersApp.RegisterJobs(jobRegistry.Register)
 	var jobClient *jobs.Client
 	if !jobRegistry.Empty() {
 		jobMetrics, err := jobs.NewMetrics(registry, pool)

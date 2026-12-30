@@ -523,8 +523,8 @@ func TestRiverMigrationUpgradesPrecedingSchemaAndRepeats(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version").Scan(&version); err != nil {
 		t.Fatalf("read schema version after river migration: %v", err)
 	}
-	if version < 6 {
-		t.Fatalf("schema version after river migration = %d, want at least 6", version)
+	if version < 7 {
+		t.Fatalf("schema version after river migration = %d, want at least 7", version)
 	}
 	for _, table := range []string{"river_job", "river_queue", "river_leader", "river_notification"} {
 		var exists bool

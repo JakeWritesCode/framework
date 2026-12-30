@@ -58,7 +58,7 @@ func (denyDeletePolicy) AllowDeletion(context.Context, identity.Actor) error {
 func TestDeleteMeEnforcesPolicyAndPassesTypedFact(t *testing.T) {
 	actor := identity.Actor{UserID: "user-1"}
 	deniedRepo := &stubAccountRepo{}
-	denied := New(stubProfiles{}, deniedRepo, denyDeletePolicy{})
+	denied := New(stubProfiles{}, deniedRepo, nil, denyDeletePolicy{})
 	if err := denied.DeleteMe(context.Background(), actor); !errors.Is(err, ErrDeletionDenied) {
 		t.Fatalf("denied DeleteMe error = %v, want ErrDeletionDenied", err)
 	}
@@ -67,7 +67,7 @@ func TestDeleteMeEnforcesPolicyAndPassesTypedFact(t *testing.T) {
 	}
 
 	repo := &stubAccountRepo{}
-	svc := New(stubProfiles{}, repo, NewPolicy())
+	svc := New(stubProfiles{}, repo, nil, NewPolicy())
 	if err := svc.DeleteMe(context.Background(), actor); err != nil {
 		t.Fatalf("DeleteMe error = %v", err)
 	}
