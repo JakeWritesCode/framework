@@ -54,6 +54,11 @@ type fixture struct {
 
 func withUsers(t *testing.T, fn func(*fixture)) {
 	t.Helper()
+	withUsersConfig(t, nil, fn)
+}
+
+func withUsersConfig(t *testing.T, mutateConfig func(*Config), fn func(*fixture)) {
+	t.Helper()
 	apptest.WithPostgres(t, migrations.Files, func(db apptest.Postgres) {
 		server := httptest.NewUnstartedServer(nil)
 		baseURL := "http://" + server.Listener.Addr().String()
@@ -100,9 +105,13 @@ func withUsers(t *testing.T, fn func(*fixture)) {
 			defer cancel()
 			_ = accessTokens.Close(ctx)
 		})
-		app, err := New(db.Pool, Config{
+		appConfig := Config{
 			Credentials: identity.BrowserAndAPICredentials(authService, accessTokens),
-		})
+		}
+		if mutateConfig != nil {
+			mutateConfig(&appConfig)
+		}
+		app, err := New(db.Pool, appConfig)
 		if err != nil {
 			t.Fatalf("create users app: %v", err)
 		}
@@ -1405,6 +1414,326 @@ func TestMissingAndUnavailableAccountsAreDistinguishedAcrossClients(t *testing.T
 			mcpResp, mcpBody := mcpRawRequest(t, f, mcpToken, nil)
 			assertSafe("MCP", mcpResp.StatusCode, strings.Join(mcpResp.Header.Values("WWW-Authenticate"), " "), mcpBody)
 		})
+	})
+}
+
+func apiPatchRequest(
+	t *testing.T,
+	f *fixture,
+	token string,
+	cookies []*http.Cookie,
+	origin string,
+	body string,
+) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPatch, f.baseURL+"/v1/users/me", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build PATCH profile request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	addBrowserCookies(req, cookies)
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		t.Fatalf("PATCH profile request: %v", err)
+	}
+	responseBody, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read PATCH profile response: %v", err)
+	}
+	return resp, responseBody
+}
+
+func (f *fixture) apiWriteToken(t *testing.T, subject string, scopes ...string) string {
+	t.Helper()
+	return f.provider.MintAccessToken(
+		subject,
+		testAPIClient,
+		f.apiAudience,
+		scopes,
+		time.Now().Add(time.Hour),
+	)
+}
+
+func profileDisplayName(t *testing.T, f *fixture, userID string) string {
+	t.Helper()
+	var name string
+	if err := f.pool.QueryRow(
+		context.Background(),
+		"SELECT display_name FROM profiles WHERE id = $1::uuid",
+		userID,
+	).Scan(&name); err != nil {
+		t.Fatalf("read display name: %v", err)
+	}
+	return name
+}
+
+func TestBrowserAndAPITokenUpdateProfileEndToEnd(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+		login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = login.callbackResp.Body.Close()
+		}()
+		profileResp, body := browserGetMe(t, f, login.finalCookies)
+		if profileResp.StatusCode != http.StatusOK {
+			t.Fatalf("initial browser profile status = %d: %s", profileResp.StatusCode, body)
+		}
+		var initial api.Profile
+		if err := json.Unmarshal(body, &initial); err != nil {
+			t.Fatalf("decode initial profile: %v", err)
+		}
+
+		browserResp, browserBody := apiPatchRequest(
+			t, f, "", login.finalCookies, f.baseURL, `{"name":"Grace Hopper"}`,
+		)
+		if browserResp.StatusCode != http.StatusOK {
+			t.Fatalf("browser PATCH status = %d, want 200: %s", browserResp.StatusCode, browserBody)
+		}
+		var updated api.Profile
+		if err := json.Unmarshal(browserBody, &updated); err != nil {
+			t.Fatalf("decode browser PATCH response: %v", err)
+		}
+		if updated.Id != initial.Id || updated.Name == nil || *updated.Name != "Grace Hopper" {
+			t.Fatalf("browser PATCH profile = %+v, initial ID %q", updated, initial.Id)
+		}
+		if got := profileDisplayName(t, f, initial.Id); got != "Grace Hopper" {
+			t.Fatalf("display name after browser PATCH = %q", got)
+		}
+
+		mcpToken := f.mcpToken(t, "ada-sub", identity.MCPScopeProfileRead)
+		session := f.ConnectMCPWithToken(t, mcpToken)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_my_profile"})
+		if err != nil {
+			t.Fatalf("MCP read after browser update: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("MCP read after browser update tool error: %s", toolResultText(result))
+		}
+		if profile := decodeToolProfile(t, result); profile.ID != initial.Id || profile.Name != "Grace Hopper" {
+			t.Fatalf("MCP profile after browser update = %+v", profile)
+		}
+
+		writeToken := f.apiWriteToken(t, "ada-sub", identity.APIScopeProfileWrite)
+		apiResp, apiBody := apiPatchRequest(
+			t, f, writeToken, nil, "", `{"name":"Katherine Johnson"}`,
+		)
+		if apiResp.StatusCode != http.StatusOK {
+			t.Fatalf("API PATCH status = %d, want 200: %s", apiResp.StatusCode, apiBody)
+		}
+		if got := profileDisplayName(t, f, initial.Id); got != "Katherine Johnson" {
+			t.Fatalf("display name after API PATCH = %q", got)
+		}
+		result, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "get_my_profile"})
+		if err != nil {
+			t.Fatalf("MCP read after API update: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("MCP read after API update tool error: %s", toolResultText(result))
+		}
+		if profile := decodeToolProfile(t, result); profile.ID != initial.Id || profile.Name != "Katherine Johnson" {
+			t.Fatalf("MCP profile after API update = %+v", profile)
+		}
+	})
+}
+
+func TestUpdateProfileValidationConflictLimitsAndUnchangedRow(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		token := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+		unchanged := func(label string) {
+			t.Helper()
+			if got := profileDisplayName(t, f, f.actor.UserID); got != "Ada Lovelace" {
+				t.Fatalf("%s changed display name to %q", label, got)
+			}
+		}
+
+		t.Run("missing required name is 400", func(t *testing.T) {
+			resp, body := apiPatchRequest(t, f, token, nil, "", `{}`)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("missing-name status = %d, want 400: %s", resp.StatusCode, body)
+			}
+			if resp.Header.Get("Content-Type") != problem.ContentType {
+				t.Fatalf("missing-name Content-Type = %q", resp.Header.Get("Content-Type"))
+			}
+			unchanged("missing name")
+		})
+
+		t.Run("missing body is 400", func(t *testing.T) {
+			resp, body := apiPatchRequest(t, f, token, nil, "", ``)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("missing-body status = %d, want 400: %s", resp.StatusCode, body)
+			}
+			unchanged("missing body")
+		})
+
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "too long", body: `{"name":"` + strings.Repeat("x", 201) + `"}`},
+			{name: "blank", body: `{"name":"   "}`},
+			{name: "control character", body: `{"name":"Ada\nLovelace"}`},
+		} {
+			t.Run("domain violation "+tc.name+" is 422 with pointer", func(t *testing.T) {
+				resp, responseBody := apiPatchRequest(t, f, token, nil, "", tc.body)
+				if resp.StatusCode != http.StatusUnprocessableEntity {
+					t.Fatalf("status = %d, want 422: %s", resp.StatusCode, responseBody)
+				}
+				if resp.Header.Get("Content-Type") != problem.ContentType {
+					t.Fatalf("Content-Type = %q", resp.Header.Get("Content-Type"))
+				}
+				var p problem.Problem
+				if err := json.Unmarshal(responseBody, &p); err != nil {
+					t.Fatalf("decode validation problem: %v", err)
+				}
+				if p.Type != problem.TypeValidation || len(p.Errors) == 0 || p.Errors[0].Pointer != "/name" {
+					t.Fatalf("validation problem = %+v", p)
+				}
+				unchanged("domain violation")
+			})
+		}
+
+		t.Run("wrapped conflict is 409", func(t *testing.T) {
+			f.Exec(t, `CREATE OR REPLACE FUNCTION force_profile_conflict() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					RAISE EXCEPTION 'simulated conflict' USING ERRCODE = '23505';
+				END $$`)
+			f.Exec(t, `CREATE TRIGGER force_profile_conflict BEFORE UPDATE ON profiles
+				FOR EACH ROW EXECUTE FUNCTION force_profile_conflict()`)
+			resp, body := apiPatchRequest(t, f, token, nil, "", `{"name":"Grace Hopper"}`)
+			if resp.StatusCode != http.StatusConflict {
+				t.Fatalf("conflict status = %d, want 409: %s", resp.StatusCode, body)
+			}
+			if resp.Header.Get("Content-Type") != problem.ContentType {
+				t.Fatalf("conflict Content-Type = %q", resp.Header.Get("Content-Type"))
+			}
+			var p problem.Problem
+			if err := json.Unmarshal(body, &p); err != nil {
+				t.Fatalf("decode conflict problem: %v", err)
+			}
+			if p.Type != problem.TypeConflict || p.Status != http.StatusConflict {
+				t.Fatalf("conflict problem = %+v", p)
+			}
+			unchanged("conflict")
+		})
+
+		t.Run("oversized body is 413", func(t *testing.T) {
+			oversized := `{"name":"` + strings.Repeat("x", 20*1024) + `"}`
+			resp, body := apiPatchRequest(t, f, token, nil, "", oversized)
+			if resp.StatusCode != http.StatusRequestEntityTooLarge {
+				t.Fatalf("oversized status = %d, want 413: %s", resp.StatusCode, body)
+			}
+			if resp.Header.Get("Content-Type") != problem.ContentType {
+				t.Fatalf("oversized Content-Type = %q", resp.Header.Get("Content-Type"))
+			}
+			unchanged("oversized body")
+		})
+	})
+}
+
+func TestUpdateProfileRejectsCrossOriginAndReadOnlyWrites(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+		login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = login.callbackResp.Body.Close()
+		}()
+		_, body := browserGetMe(t, f, login.finalCookies)
+		var profile api.Profile
+		if err := json.Unmarshal(body, &profile); err != nil {
+			t.Fatalf("decode profile: %v", err)
+		}
+		unchanged := func(label string) {
+			t.Helper()
+			if got := profileDisplayName(t, f, profile.Id); got != "Ada Lovelace" {
+				t.Fatalf("%s changed display name to %q", label, got)
+			}
+		}
+
+		crossResp, crossBody := apiPatchRequest(
+			t, f, "", login.finalCookies, "https://evil.example", `{"name":"Cross Origin"}`,
+		)
+		if crossResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("cross-origin status = %d, want 403: %s", crossResp.StatusCode, crossBody)
+		}
+		unchanged("cross-origin PATCH")
+
+		readToken := f.apiToken(t, "ada-sub", identity.APIScopeProfileRead)
+		readResp, readBody := apiPatchRequest(
+			t, f, readToken, nil, "", `{"name":"Read Only"}`,
+		)
+		if readResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("read-only status = %d, want 403: %s", readResp.StatusCode, readBody)
+		}
+		if challenge := readResp.Header.Get("WWW-Authenticate"); !strings.Contains(challenge, "insufficient_scope") {
+			t.Fatalf("read-only challenge = %q", challenge)
+		}
+		unchanged("read-only PATCH")
+	})
+}
+
+func TestUpdateProfileThrottlingLeavesRowUnchanged(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		token := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+		for i := 0; i < 10; i++ {
+			resp, body := apiPatchRequest(t, f, token, nil, "", `{"name":"Allowed Update"}`)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("write %d status = %d, want 200: %s", i, resp.StatusCode, body)
+			}
+		}
+		resp, body := apiPatchRequest(t, f, token, nil, "", `{"name":"Blocked Update"}`)
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("throttled write status = %d, want 429: %s", resp.StatusCode, body)
+		}
+		if resp.Header.Get("Content-Type") != problem.ContentType {
+			t.Fatalf("throttled Content-Type = %q", resp.Header.Get("Content-Type"))
+		}
+		if resp.Header.Get("Retry-After") == "" {
+			t.Fatal("throttled response has no Retry-After")
+		}
+		if got := profileDisplayName(t, f, f.actor.UserID); got != "Allowed Update" {
+			t.Fatalf("display name after throttled write = %q", got)
+		}
+	})
+}
+
+func TestUpdateProfileDeadlineReturnsTimeoutAndLeavesRowUnchanged(t *testing.T) {
+	withUsersConfig(t, func(cfg *Config) {
+		cfg.RequestTimeout = 50 * time.Millisecond
+	}, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		f.Exec(t, `CREATE OR REPLACE FUNCTION slow_profile_update() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				PERFORM pg_sleep(1);
+				RETURN NEW;
+			END $$`)
+		f.Exec(t, `CREATE TRIGGER slow_profile_update BEFORE UPDATE ON profiles
+			FOR EACH ROW EXECUTE FUNCTION slow_profile_update()`)
+		token := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+		start := time.Now()
+		resp, body := apiPatchRequest(t, f, token, nil, "", `{"name":"Too Slow"}`)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("deadline PATCH took %s", elapsed)
+		}
+		if resp.StatusCode != http.StatusGatewayTimeout {
+			t.Fatalf("deadline status = %d, want 504: %s", resp.StatusCode, body)
+		}
+		if resp.Header.Get("Content-Type") != problem.ContentType {
+			t.Fatalf("deadline Content-Type = %q", resp.Header.Get("Content-Type"))
+		}
+		if got := profileDisplayName(t, f, f.actor.UserID); got != "Ada Lovelace" {
+			t.Fatalf("deadline PATCH changed display name to %q", got)
+		}
 	})
 }
 

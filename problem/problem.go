@@ -17,18 +17,28 @@ const (
 	TypeForbidden        = "urn:framework:problem:forbidden"
 	TypeNotFound         = "urn:framework:problem:not-found"
 	TypeMethodNotAllowed = "urn:framework:problem:method-not-allowed"
-	TypeConflict         = "urn:framework:problem:conflict"
 	TypeValidation       = "urn:framework:problem:validation"
+	TypeConflict         = "urn:framework:problem:conflict"
+	TypePayloadTooLarge  = "urn:framework:problem:payload-too-large"
+	TypeRateLimited      = "urn:framework:problem:rate-limited"
+	TypeTimeout          = "urn:framework:problem:timeout"
 	TypeInternal         = "urn:framework:problem:internal"
 )
 
+// FieldError points at one invalid request field.
+type FieldError struct {
+	Pointer string `json:"pointer"`
+	Detail  string `json:"detail"`
+}
+
 // Problem is an RFC 9457 problem details document.
 type Problem struct {
-	Type     string `json:"type"`
-	Title    string `json:"title"`
-	Status   int    `json:"status"`
-	Detail   string `json:"detail,omitempty"`
-	Instance string `json:"instance,omitempty"`
+	Type     string       `json:"type"`
+	Title    string       `json:"title"`
+	Status   int          `json:"status"`
+	Detail   string       `json:"detail,omitempty"`
+	Instance string       `json:"instance,omitempty"`
+	Errors   []FieldError `json:"errors,omitempty"`
 }
 
 // New builds a problem with the standard title for status.
@@ -43,6 +53,13 @@ func New(status int, detail string) Problem {
 		Status: status,
 		Detail: detail,
 	}
+}
+
+// NewValidation builds a 422 problem with field pointers.
+func NewValidation(detail string, fields ...FieldError) Problem {
+	p := New(http.StatusUnprocessableEntity, detail)
+	p.Errors = fields
+	return p
 }
 
 func typeURI(status int) string {
@@ -61,6 +78,12 @@ func typeURI(status int) string {
 		return TypeConflict
 	case http.StatusUnprocessableEntity:
 		return TypeValidation
+	case http.StatusRequestEntityTooLarge:
+		return TypePayloadTooLarge
+	case http.StatusTooManyRequests:
+		return TypeRateLimited
+	case http.StatusGatewayTimeout:
+		return TypeTimeout
 	case http.StatusInternalServerError:
 		return TypeInternal
 	default:

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -18,7 +19,11 @@ import (
 
 // Config configures the users application.
 type Config struct {
-	Credentials func(http.Handler) http.Handler
+	Credentials       func(http.Handler) http.Handler
+	MaxBodyBytes      int64
+	RequestTimeout    time.Duration
+	WriteRateBurst    int
+	WriteRateInterval time.Duration
 }
 
 // App assembles the users store, domain and ingress.
@@ -34,7 +39,13 @@ func New(pool *pgxpool.Pool, cfg Config) (*App, error) {
 	}
 	repo := store.New(pool)
 	service := domain.New(repo, repo, domain.NewPolicy())
-	handlers, err := ingress.New(service, cfg.Credentials)
+	handlers, err := ingress.New(service, ingress.Config{
+		Credentials:       cfg.Credentials,
+		MaxBodyBytes:      cfg.MaxBodyBytes,
+		RequestTimeout:    cfg.RequestTimeout,
+		WriteRateBurst:    cfg.WriteRateBurst,
+		WriteRateInterval: cfg.WriteRateInterval,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("users: %w", err)
 	}

@@ -4,8 +4,7 @@ The [first migration](../internal/scaffold/starter/internal/db/migrations/00001_
 creates profiles and identity bindings, and
 [the second](../internal/scaffold/starter/internal/db/migrations/00002_sessions.sql)
 creates the SCS session table. The starter implements the browser, API and MCP
-flows below. The scaffolding CLI, profile editing and deletion flow are future
-work. You can deploy the Logto service independently. For a local serve/login
+flows below. The scaffolding CLI and deletion flow are future work. You can deploy the Logto service independently. For a local serve/login
 walkthrough, see the [quickstart](../README.md#run-the-starter).
 
 1. [Deploy Logto on Coolify](auth/logto.md) or use an existing issuer.

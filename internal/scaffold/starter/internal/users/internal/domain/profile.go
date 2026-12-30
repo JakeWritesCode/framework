@@ -5,12 +5,37 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"example.com/you/framework/identity"
 )
 
-// ErrProfileNotFound means the actor has no active profile in this project.
-var ErrProfileNotFound = errors.New("profile not found")
+// Stable domain errors mapped to HTTP problems at the boundary.
+var (
+	ErrProfileNotFound = errors.New("profile not found")
+	ErrConflict        = errors.New("profile conflict")
+	ErrValidation      = errors.New("profile validation failed")
+)
+
+// FieldError points at one invalid domain field.
+type FieldError struct {
+	Pointer string
+	Detail  string
+}
+
+// ValidationError carries one or more domain validation failures.
+type ValidationError struct {
+	Fields []FieldError
+}
+
+func (e *ValidationError) Error() string {
+	return fmt.Sprintf("%s: %d invalid field(s)", ErrValidation, len(e.Fields))
+}
+
+// Unwrap allows errors.Is(err, ErrValidation).
+func (e *ValidationError) Unwrap() error { return ErrValidation }
 
 // Profile is the project's local account view.
 type Profile struct {
@@ -23,15 +48,21 @@ type ProfileReader interface {
 	Profile(ctx context.Context, userID string) (Profile, error)
 }
 
+// ProfileRepository reads and updates profiles by local user ID.
+type ProfileRepository interface {
+	ProfileReader
+	UpdateProfile(ctx context.Context, userID string, displayName string) (Profile, error)
+}
+
 // Service implements the users use cases.
 type Service struct {
-	profiles ProfileReader
+	profiles ProfileRepository
 	accounts AccountRepository
 	policy   OnboardingPolicy
 }
 
 // New creates a users domain service.
-func New(profiles ProfileReader, accounts AccountRepository, policy OnboardingPolicy) *Service {
+func New(profiles ProfileRepository, accounts AccountRepository, policy OnboardingPolicy) *Service {
 	return &Service{profiles: profiles, accounts: accounts, policy: policy}
 }
 
@@ -42,4 +73,47 @@ func (s *Service) Me(ctx context.Context, actor identity.Actor) (Profile, error)
 		return Profile{}, fmt.Errorf("users: me: %w", err)
 	}
 	return profile, nil
+}
+
+// UpdateMe validates and persists a new display name for the authenticated actor.
+func (s *Service) UpdateMe(ctx context.Context, actor identity.Actor, displayName string) (Profile, error) {
+	name, err := validateDisplayName(displayName)
+	if err != nil {
+		return Profile{}, err
+	}
+	profile, err := s.profiles.UpdateProfile(ctx, actor.UserID, name)
+	if err != nil {
+		return Profile{}, fmt.Errorf("users: update me: %w", err)
+	}
+	return profile, nil
+}
+
+func validateDisplayName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	var fields []FieldError
+	if name == "" {
+		fields = append(fields, FieldError{
+			Pointer: "/name",
+			Detail:  "Name must not be blank.",
+		})
+	}
+	if utf8.RuneCountInString(name) > 200 {
+		fields = append(fields, FieldError{
+			Pointer: "/name",
+			Detail:  "Name must be at most 200 characters.",
+		})
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			fields = append(fields, FieldError{
+				Pointer: "/name",
+				Detail:  "Name must not contain control characters.",
+			})
+			break
+		}
+	}
+	if len(fields) > 0 {
+		return "", &ValidationError{Fields: fields}
+	}
+	return name, nil
 }

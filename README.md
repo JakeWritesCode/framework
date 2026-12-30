@@ -2,8 +2,8 @@
 
 A Go starter for building apps that share a Postgres database. The bundled
 `users` app includes migrations, OIDC browser sign-in, signed API and MCP
-access-token verification, read-only profile endpoints and host telemetry.
-The scaffolding CLI and profile editing/deletion flows are future work.
+access-token verification, profile read/update endpoints and host telemetry.
+The scaffolding CLI and account deletion flow are future work.
 
 ## Run the starter
 

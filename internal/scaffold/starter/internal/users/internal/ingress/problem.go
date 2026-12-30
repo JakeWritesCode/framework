@@ -1,6 +1,7 @@
 package ingress
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -11,9 +12,24 @@ import (
 )
 
 func classifyError(err error) problem.Problem {
+	var validationErr *domain.ValidationError
+	if errors.As(err, &validationErr) {
+		fields := make([]problem.FieldError, 0, len(validationErr.Fields))
+		for _, field := range validationErr.Fields {
+			fields = append(fields, problem.FieldError{
+				Pointer: field.Pointer,
+				Detail:  field.Detail,
+			})
+		}
+		return problem.NewValidation("The request violates profile rules.", fields...)
+	}
 	switch {
 	case errors.Is(err, identity.ErrNoActor):
 		return problem.New(http.StatusUnauthorized, "Authentication is required.")
+	case errors.Is(err, context.DeadlineExceeded):
+		return problem.New(http.StatusGatewayTimeout, "The request timed out.")
+	case errors.Is(err, domain.ErrConflict):
+		return problem.New(http.StatusConflict, "The profile could not be updated because of a conflict.")
 	case errors.Is(err, domain.ErrProfileNotFound):
 		return problem.New(http.StatusNotFound, "The profile was not found.")
 	default:
@@ -33,6 +49,11 @@ func (h *HTTP) writeProblem(w http.ResponseWriter, r *http.Request, p problem.Pr
 }
 
 func (h *HTTP) writeValidationError(w http.ResponseWriter, r *http.Request, status int, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		h.writeProblem(w, r, problem.New(http.StatusRequestEntityTooLarge, "The request body is too large."))
+		return
+	}
 	var scopeErr *identity.ScopeError
 	if errors.As(err, &scopeErr) {
 		challenge := `Bearer error="insufficient_scope"`
@@ -55,6 +76,8 @@ func (h *HTTP) writeValidationError(w http.ResponseWriter, r *http.Request, stat
 		h.writeProblem(w, r, problem.New(http.StatusNotFound, "The requested resource was not found."))
 	case http.StatusMethodNotAllowed:
 		h.writeProblem(w, r, problem.New(http.StatusMethodNotAllowed, "The request method is not allowed."))
+	case http.StatusRequestEntityTooLarge:
+		h.writeProblem(w, r, problem.New(http.StatusRequestEntityTooLarge, "The request body is too large."))
 	case http.StatusInternalServerError:
 		h.writeProblem(w, r, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
 	default:
@@ -63,6 +86,11 @@ func (h *HTTP) writeValidationError(w http.ResponseWriter, r *http.Request, stat
 }
 
 func (h *HTTP) writeBadRequest(w http.ResponseWriter, r *http.Request, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		h.writeProblem(w, r, problem.New(http.StatusRequestEntityTooLarge, "The request body is too large."))
+		return
+	}
 	h.writeProblem(w, r, problem.New(http.StatusBadRequest, "The request is invalid."))
 }
 

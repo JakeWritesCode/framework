@@ -19,13 +19,22 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+// FieldError defines model for FieldError.
+type FieldError struct {
+	Detail string `json:"detail"`
+
+	// Pointer JSON Pointer to the invalid field.
+	Pointer string `json:"pointer"`
+}
+
 // Problem defines model for Problem.
 type Problem struct {
-	Detail   *string `json:"detail,omitempty"`
-	Instance *string `json:"instance,omitempty"`
-	Status   int     `json:"status"`
-	Title    string  `json:"title"`
-	Type     string  `json:"type"`
+	Detail   *string       `json:"detail,omitempty"`
+	Errors   *[]FieldError `json:"errors,omitempty"`
+	Instance *string       `json:"instance,omitempty"`
+	Status   int           `json:"status"`
+	Title    string        `json:"title"`
+	Type     string        `json:"type"`
 }
 
 // Profile defines model for Profile.
@@ -33,6 +42,18 @@ type Profile struct {
 	Id   string  `json:"id"`
 	Name *string `json:"name,omitempty"`
 }
+
+// UpdateProfile defines model for UpdateProfile.
+type UpdateProfile struct {
+	// Name New display name for the authenticated profile.
+	Name string `json:"name"`
+}
+
+// BadRequest defines model for BadRequest.
+type BadRequest = Problem
+
+// Conflict defines model for Conflict.
+type Conflict = Problem
 
 // Forbidden defines model for Forbidden.
 type Forbidden = Problem
@@ -43,14 +64,29 @@ type InternalServerError = Problem
 // NotFound defines model for NotFound.
 type NotFound = Problem
 
+// PayloadTooLarge defines model for PayloadTooLarge.
+type PayloadTooLarge = Problem
+
+// RateLimited defines model for RateLimited.
+type RateLimited = Problem
+
 // Unauthorized defines model for Unauthorized.
 type Unauthorized = Problem
+
+// ValidationFailed defines model for ValidationFailed.
+type ValidationFailed = Problem
+
+// UpdateMeJSONRequestBody defines body for UpdateMe for application/json ContentType.
+type UpdateMeJSONRequestBody = UpdateProfile
 
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
 	// GetMe Read the authenticated user's profile
 	// (GET /v1/users/me)
 	GetMe(w http.ResponseWriter, r *http.Request)
+	// UpdateMe Update the authenticated user's profile
+	// (PATCH /v1/users/me)
+	UpdateMe(w http.ResponseWriter, r *http.Request)
 }
 
 // Unimplemented server implementation that returns http.StatusNotImplemented for each endpoint.
@@ -60,6 +96,12 @@ type Unimplemented struct{}
 // GetMe Read the authenticated user's profile
 // (GET /v1/users/me)
 func (_ Unimplemented) GetMe(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// UpdateMe Update the authenticated user's profile
+// (PATCH /v1/users/me)
+func (_ Unimplemented) UpdateMe(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -77,6 +119,20 @@ func (siw *ServerInterfaceWrapper) GetMe(w http.ResponseWriter, r *http.Request)
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetMe(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// UpdateMe operation middleware
+func (siw *ServerInterfaceWrapper) UpdateMe(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.UpdateMe(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -202,9 +258,16 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/v1/users/me", wrapper.GetMe)
 	})
+	r.Group(func(r chi.Router) {
+		r.Patch(options.BaseURL+"/v1/users/me", wrapper.UpdateMe)
+	})
 
 	return r
 }
+
+type BadRequestApplicationProblemPlusJSONResponse Problem
+
+type ConflictApplicationProblemPlusJSONResponse Problem
 
 type ForbiddenApplicationProblemPlusJSONResponse Problem
 
@@ -212,7 +275,13 @@ type InternalServerErrorApplicationProblemPlusJSONResponse Problem
 
 type NotFoundApplicationProblemPlusJSONResponse Problem
 
+type PayloadTooLargeApplicationProblemPlusJSONResponse Problem
+
+type RateLimitedApplicationProblemPlusJSONResponse Problem
+
 type UnauthorizedApplicationProblemPlusJSONResponse Problem
+
+type ValidationFailedApplicationProblemPlusJSONResponse Problem
 
 type GetMeRequestObject struct {
 }
@@ -299,11 +368,180 @@ func (response GetMe500ApplicationProblemPlusJSONResponse) VisitGetMeResponse(w 
 	return err
 }
 
+type UpdateMeRequestObject struct {
+	Body *UpdateMeJSONRequestBody
+}
+
+type UpdateMeResponseObject interface {
+	VisitUpdateMeResponse(w http.ResponseWriter) error
+}
+
+type UpdateMe200JSONResponse Profile
+
+func (response UpdateMe200JSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateMe400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateMe400ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateMe401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateMe401ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateMe403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateMe403ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateMe404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateMe404ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateMe409ApplicationProblemPlusJSONResponse struct {
+	ConflictApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateMe409ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateMe413ApplicationProblemPlusJSONResponse struct {
+	PayloadTooLargeApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateMe413ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(413)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateMe422ApplicationProblemPlusJSONResponse struct {
+	ValidationFailedApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateMe422ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateMe429ApplicationProblemPlusJSONResponse struct {
+	RateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateMe429ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateMe500ApplicationProblemPlusJSONResponse struct {
+	InternalServerErrorApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateMe500ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 // StrictServerInterface represents all server handlers.
 type StrictServerInterface interface {
 	// GetMe Read the authenticated user's profile
 	// (GET /v1/users/me)
 	GetMe(ctx context.Context, request GetMeRequestObject) (GetMeResponseObject, error)
+	// UpdateMe Update the authenticated user's profile
+	// (PATCH /v1/users/me)
+	UpdateMe(ctx context.Context, request UpdateMeRequestObject) (UpdateMeResponseObject, error)
 }
 
 type StrictHandlerFunc func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error)
@@ -369,23 +607,60 @@ func (sh *strictHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// UpdateMe operation middleware
+func (sh *strictHandler) UpdateMe(w http.ResponseWriter, r *http.Request) {
+	var request UpdateMeRequestObject
+
+	var body UpdateMeJSONRequestBody
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.UpdateMe(ctx, request.(UpdateMeRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "UpdateMe")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(UpdateMeResponseObject); ok {
+		if err := validResponse.VisitUpdateMeResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // Base64 encoded, compressed with deflate, json marshaled OpenAPI spec.
 // Stored as a slice of fixed-width chunks rather than one concatenated
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"vFVNbyM3DP0rAlughw48zmZ7mVtQdIugaBF0m1NgFLJE29qdEVWK46xrzH8vKK2ddequ00tuGlHke3z8",
-	"mD04GhJFjJKh2wNjThQzlo93xMvgPUb9cBQFo+jRptQHZyVQbBPTssfh+w+ZyrPsNjhYPX3LuIIOvmmf",
-	"ENpqze1d9YJpmhrwmB2HpOGggz82aByjxyjB9tl4MpHErNlGMdY5zNkIGdmEbCghFxowNXAbBTna/j3y",
-	"FvknZuLX5H0TzRjxU0In6A0qvCHnRmb0Su83knc0Rv/aWjL+NWJWToyZRnZoHm0umq4Kn6mB+2hH2RCH",
-	"v/FV+d2MstE61/gm5MI2MHpDbORZJ1hGE+LW9sGDxvoMoPgHjG4PibUrJNQW9ig29HqSXULoIAuHuNak",
-	"Q8xio8OzxixWxvyFKUTBNbLaJEh/3qte7GFFPFiBDkYO0Dx/NzVwSBO6h2o9RD0iL45utPyATjT8HdMq",
-	"VOjTLIM/Syfa4RzPZ/jBnwFTCdCNHGT3XmWuOEu0jKxVK1n29FiuD81TqvgjefzX5T330MFGJOWubdU0",
-	"w092SD3OHA0tBe/KrebvKFW0VNPtGK2HDn5H60tP2KeuQW/GjPxdNp8fQ3N0e+QgmtJ98lbwsqfWjz7i",
-	"i7iWh0Wlg2767o3GcEQfAx40Ctrm9QoOBdGZ+jNjzjoExwg2hV9wV6ckxBWVwtVOg/uMnM3N3S00sEXO",
-	"dXrms6vZXCEpYbQpQAfXs/nsWjWwsikatturVvPMbW2FNZapPi7OW1X2Z5Rfld7J8n8zn39lFfzvFVAl",
-	"Pr+iLpXl7fzqvxCOlNuTHVacri87Pf3hisfbyx7HNT418EOV6OsO535LX44XdA+ng/Vw2viLqdmfNNXD",
-	"Ylo0kMdhsLx78VxM0zT9EwAA//8=",
+	"zFdBb+M2E/0rBL8P6KFay8mmh+qWXTRF2m0aJJtegqAYk2OLuxSpDqk4bqD/XgxpK3biXXuBwulNEjmc",
+	"xzdvHqlHqXzTeocuBlk9SsLQehcwvbwDfYV/dRgivynvIrr0CG1rjYJovCtb8hOLzfefgnc8FlSNDfDT",
+	"/wmnspL/K59SlHk0lJc5SvZ9X0iNQZFpeTlZyY81CspphQmiATv11KAWnkQOf2PcPVijZV/I995NrVEH",
+	"R9i1GiIKtUyPWsxNrAU4H2skoWpwM2SAZ54mRmt0h0aoCDW6aMAGob1wPooZgYsClMIQRPQi1iYI3yIl",
+	"GIz23EUkB/Ya6R7pJyJPh8R96kTn8KHFxChyeuGV6ogwVfvCxzPfOf1KekQtCIPvSKGYQ0icThOevpCX",
+	"sLAe9EfvPwDN8LVaZuL1QuCDQtRBxDpL1Mw6Qi2saUxkrFcQ8QO/4GGp9F404BZiTiZiEHMkFBAjNm3M",
+	"Bb5x0MXak/n7sMhOu1hzs+T12XeYT0PZduKzdgJCseZBf/BDCjwDY1G/olvO0do3S7+cdFHcG2+Bqda+",
+	"AeMEdRaD5GWWa3PqM4NWD73eEjtCNPkM0BjBWH6KixZlJUMk42a87dYbdos8ax3TL9e/X4jLPJptZqBL",
+	"TDnXSBbPl+sLuWJcVrfD2sUKwN0Q4SefUCUVr2j5FtDJU9IkE7EJu5hfo6YfEAARLPjduBDBKdyaKUSI",
+	"XVgb4h3NMC9kot0elT88Sq4hRFnJjsxOttLoatUh8xcom5qcepMyo7fCcdBsw/ksv9Fbk92kM3ItJWht",
+	"WCNgL9eST8EGLJ7hWSXeVNYFzoU2obWwEDxDTJfdCU/9i1q0OeVumaUsL6Fz9VB1ZOLimoWQIU0QCImd",
+	"IhXI+nn6vDKs1ODvvcYXH2/IykrWMbahKkseGuEDNK3FkfJN6Y1W6SuXTvk2Z1vuoSIELSt5haC37LQL",
+	"SN+F1YZlMYQlh5XVsga7I1l6/jPuhTVNTCyteON5x7yG8v6zwRVHhmuWP8mVltgO/wwYAlf0qaVa8ysu",
+	"ssEZN/VJc7lJ5E1ACuL08lwW8h4pZCmMR0ejMaf0LTpojazk29F49JY5gFgnDsv7o5L3GcosphkmQx5u",
+	"POfM7M8Yf2N4G1ff4/H4Ky7+ze6dKd7u3rvKcjI++lKGAXK5cW6moLe7g56upiniZHfEcP/qC/lDpujr",
+	"Advuk+vtJavbzca63RT+XV88bojq9q6/K2TomgZosXdf9EkUqn5Z/dwfSwGkY/Sd14t/rfabFthv+k+k",
+	"DvvXE17+hdGbWtujpmu/hf9heZ6Mf9wdMPw9csDRHpieX/I57vh4d9yLK2IK3APh+k39AE2Xj42dXbf3",
+	"qdL3/T8BAAD//w==",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

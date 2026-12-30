@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/go-chi/chi/v5"
@@ -18,23 +19,53 @@ import (
 	"example.com/you/framework/problem"
 )
 
+// Config configures the users HTTP ingress middleware.
+type Config struct {
+	Credentials       func(http.Handler) http.Handler
+	MaxBodyBytes      int64
+	RequestTimeout    time.Duration
+	WriteRateBurst    int
+	WriteRateInterval time.Duration
+}
+
 // HTTP implements the users strict server interface.
 type HTTP struct {
-	users       *domain.Service
-	validator   func(http.Handler) http.Handler
-	credentials func(http.Handler) http.Handler
+	users          *domain.Service
+	validator      func(http.Handler) http.Handler
+	credentials    func(http.Handler) http.Handler
+	maxBodyBytes   int64
+	requestTimeout time.Duration
+	writeLimiter   *keyedLimiter
 }
 
 // New creates the users HTTP ingress.
-func New(users *domain.Service, credentials func(http.Handler) http.Handler) (*HTTP, error) {
+func New(users *domain.Service, cfg Config) (*HTTP, error) {
 	if users == nil {
 		return nil, errors.New("users ingress: nil domain service")
+	}
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = defaultMaxBodyBytes
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = defaultRequestTimeout
+	}
+	if cfg.WriteRateBurst <= 0 {
+		cfg.WriteRateBurst = defaultWriteRateBurst
+	}
+	if cfg.WriteRateInterval <= 0 {
+		cfg.WriteRateInterval = defaultWriteRateInterval
 	}
 	spec, err := api.GetSpec()
 	if err != nil {
 		return nil, fmt.Errorf("users ingress: load OpenAPI spec: %w", err)
 	}
-	h := &HTTP{users: users, credentials: credentials}
+	h := &HTTP{
+		users:          users,
+		credentials:    cfg.Credentials,
+		maxBodyBytes:   cfg.MaxBodyBytes,
+		requestTimeout: cfg.RequestTimeout,
+		writeLimiter:   newKeyedLimiter(cfg.WriteRateInterval, cfg.WriteRateBurst),
+	}
 	h.validator = nethttpmiddleware.OapiRequestValidatorWithOptions(spec, &nethttpmiddleware.Options{
 		Options: openapi3filter.Options{
 			AuthenticationFunc: func(ctx context.Context, input *openapi3filter.AuthenticationInput) error {
@@ -93,11 +124,7 @@ func (h *HTTP) Routes(router chi.Router) {
 		RequestErrorHandlerFunc:  h.writeBadRequest,
 		ResponseErrorHandlerFunc: h.writeError,
 	})
-	credentials := h.credentials
-	if credentials == nil {
-		credentials = func(next http.Handler) http.Handler { return next }
-	}
-	scoped := router.With(credentials, trackResponse, h.validator)
+	scoped := router.With(h.apiMiddleware()...)
 	api.HandlerWithOptions(strict, api.ChiServerOptions{
 		BaseRouter:       scoped,
 		ErrorHandlerFunc: h.writeBadRequest,
@@ -115,6 +142,28 @@ func (h *HTTP) GetMe(ctx context.Context, _ api.GetMeRequestObject) (api.GetMeRe
 		return nil, err
 	}
 	return api.GetMe200JSONResponse(toAPIProfile(profile)), nil
+}
+
+// UpdateMe updates the authenticated user's display name.
+func (h *HTTP) UpdateMe(
+	ctx context.Context,
+	request api.UpdateMeRequestObject,
+) (api.UpdateMeResponseObject, error) {
+	actor, err := identity.FromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if request.Body == nil {
+		return nil, &domain.ValidationError{Fields: []domain.FieldError{{
+			Pointer: "/name",
+			Detail:  "Name is required.",
+		}}}
+	}
+	profile, err := h.users.UpdateMe(ctx, actor, request.Body.Name)
+	if err != nil {
+		return nil, err
+	}
+	return api.UpdateMe200JSONResponse(toAPIProfile(profile)), nil
 }
 
 func toAPIProfile(profile domain.Profile) api.Profile {
