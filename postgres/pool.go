@@ -12,8 +12,9 @@ import (
 
 // Config describes a PostgreSQL pool owned by the host process.
 type Config struct {
-	URL      string
-	MaxConns int32
+	URL        string
+	MaxConns   int32
+	SearchPath string
 }
 
 // Open parses the configuration, opens a pool and verifies a connection.
@@ -27,6 +28,9 @@ func Open(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	}
 	if cfg.MaxConns > 0 {
 		poolCfg.MaxConns = cfg.MaxConns
+	}
+	if cfg.SearchPath != "" {
+		poolCfg.ConnConfig.RuntimeParams["search_path"] = cfg.SearchPath
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
