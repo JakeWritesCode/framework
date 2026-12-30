@@ -4,7 +4,7 @@ The [first migration](../internal/scaffold/starter/internal/db/migrations/00001_
 creates profiles and identity bindings, and
 [the second](../internal/scaffold/starter/internal/db/migrations/00002_sessions.sql)
 creates the SCS session table. The starter implements the browser, API and MCP
-flows below. The scaffolding CLI and deletion flow are future work. You can deploy the Logto service independently. For a local serve/login
+flows below. The scaffolding CLI is future work. You can deploy the Logto service independently. For a local serve/login
 walkthrough, see the [quickstart](../README.md#run-the-starter).
 
 1. [Deploy Logto on Coolify](auth/logto.md) or use an existing issuer.
@@ -61,10 +61,10 @@ Store the local user ID and session version in each browser session. Compare
 the version with the active binding on every request.
 
 When disabling an account, block its binding and increment the session version
-in one transaction. The planned deletion flow will also remove the profile and
-record `users.deleted.v1` in the outbox. Keep the blocked binding to prevent
-automatic re-enrolment. Other projects can continue using the same Logto
-identity.
+in one transaction. Deleting an account removes the local profile, blocks its
+binding, increments the session version and records `users.deleted.v1` in the
+outbox in one transaction. Keep the blocked binding to prevent automatic
+re-enrolment. Other projects can continue using the same Logto identity.
 
 [Provider-side revocation](https://docs.logto.io/end-user-flows/sign-out)
 can take until token expiry to reach an offline verifier. Local account

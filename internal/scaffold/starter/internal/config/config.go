@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"example.com/you/framework/outbox"
 	"example.com/you/framework/postgres"
 	"example.com/you/framework/telemetry"
 )
@@ -23,6 +24,7 @@ type Config struct {
 	API      APIConfig
 	MCP      MCPConfig
 	Auth     AuthConfig
+	Outbox   outbox.Config
 	Log      telemetry.LoggerConfig
 }
 
@@ -130,6 +132,18 @@ func Load(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("config: parse AUTH_COOKIE_SECURE: %w", err)
 		}
 	}
+	outboxMode, err := outbox.ParseMode(valueOr(getenv, "OUTBOX_MODE", "pending"))
+	if err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	outboxRetention, err := parsePositiveDuration(getenv, "OUTBOX_LOCAL_RETENTION", 7*24*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	outboxConfig, err := outbox.Normalize(outbox.Config{Mode: outboxMode, LocalRetention: outboxRetention})
+	if err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
 	scopes := splitCSV(getenv("AUTH_SCOPES"))
 	if len(scopes) == 0 {
 		scopes = []string{"openid", "profile"}
@@ -166,6 +180,7 @@ func Load(getenv func(string) string) (Config, error) {
 			SessionCleanupInterval: sessionCleanupInterval,
 			HTTPTimeout:            httpTimeout,
 		},
+		Outbox: outboxConfig,
 		Log: telemetry.LoggerConfig{
 			Level:       level,
 			JSON:        jsonLogs,

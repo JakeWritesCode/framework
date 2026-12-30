@@ -81,6 +81,9 @@ type UpdateMeJSONRequestBody = UpdateProfile
 
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
+	// DeleteMe Delete the authenticated user's account
+	// (DELETE /v1/users/me)
+	DeleteMe(w http.ResponseWriter, r *http.Request)
 	// GetMe Read the authenticated user's profile
 	// (GET /v1/users/me)
 	GetMe(w http.ResponseWriter, r *http.Request)
@@ -92,6 +95,12 @@ type ServerInterface interface {
 // Unimplemented server implementation that returns http.StatusNotImplemented for each endpoint.
 
 type Unimplemented struct{}
+
+// DeleteMe Delete the authenticated user's account
+// (DELETE /v1/users/me)
+func (_ Unimplemented) DeleteMe(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
 
 // GetMe Read the authenticated user's profile
 // (GET /v1/users/me)
@@ -113,6 +122,20 @@ type ServerInterfaceWrapper struct {
 }
 
 type MiddlewareFunc func(http.Handler) http.Handler
+
+// DeleteMe operation middleware
+func (siw *ServerInterfaceWrapper) DeleteMe(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DeleteMe(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
 
 // GetMe operation middleware
 func (siw *ServerInterfaceWrapper) GetMe(w http.ResponseWriter, r *http.Request) {
@@ -256,6 +279,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	}
 
 	r.Group(func(r chi.Router) {
+		r.Delete(options.BaseURL+"/v1/users/me", wrapper.DeleteMe)
+	})
+	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/v1/users/me", wrapper.GetMe)
 	})
 	r.Group(func(r chi.Router) {
@@ -282,6 +308,85 @@ type RateLimitedApplicationProblemPlusJSONResponse Problem
 type UnauthorizedApplicationProblemPlusJSONResponse Problem
 
 type ValidationFailedApplicationProblemPlusJSONResponse Problem
+
+type DeleteMeRequestObject struct {
+}
+
+type DeleteMeResponseObject interface {
+	VisitDeleteMeResponse(w http.ResponseWriter) error
+}
+
+type DeleteMe204Response struct {
+}
+
+func (response DeleteMe204Response) VisitDeleteMeResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type DeleteMe401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteMe401ApplicationProblemPlusJSONResponse) VisitDeleteMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteMe403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteMe403ApplicationProblemPlusJSONResponse) VisitDeleteMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteMe404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteMe404ApplicationProblemPlusJSONResponse) VisitDeleteMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteMe500ApplicationProblemPlusJSONResponse struct {
+	InternalServerErrorApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteMe500ApplicationProblemPlusJSONResponse) VisitDeleteMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
 
 type GetMeRequestObject struct {
 }
@@ -536,6 +641,9 @@ func (response UpdateMe500ApplicationProblemPlusJSONResponse) VisitUpdateMeRespo
 
 // StrictServerInterface represents all server handlers.
 type StrictServerInterface interface {
+	// DeleteMe Delete the authenticated user's account
+	// (DELETE /v1/users/me)
+	DeleteMe(ctx context.Context, request DeleteMeRequestObject) (DeleteMeResponseObject, error)
 	// GetMe Read the authenticated user's profile
 	// (GET /v1/users/me)
 	GetMe(ctx context.Context, request GetMeRequestObject) (GetMeResponseObject, error)
@@ -581,6 +689,30 @@ type strictHandler struct {
 	ssi         StrictServerInterface
 	middlewares []StrictMiddlewareFunc
 	options     StrictHTTPServerOptions
+}
+
+// DeleteMe operation middleware
+func (sh *strictHandler) DeleteMe(w http.ResponseWriter, r *http.Request) {
+	var request DeleteMeRequestObject
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.DeleteMe(ctx, request.(DeleteMeRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "DeleteMe")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(DeleteMeResponseObject); ok {
+		if err := validResponse.VisitDeleteMeResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
 }
 
 // GetMe operation middleware
@@ -643,24 +775,24 @@ func (sh *strictHandler) UpdateMe(w http.ResponseWriter, r *http.Request) {
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"zFdBb+M2E/0rBL8P6KFay8mmh+qWXTRF2m0aJJtegqAYk2OLuxSpDqk4bqD/XgxpK3biXXuBwulNEjmc",
-	"xzdvHqlHqXzTeocuBlk9SsLQehcwvbwDfYV/dRgivynvIrr0CG1rjYJovCtb8hOLzfefgnc8FlSNDfDT",
-	"/wmnspL/K59SlHk0lJc5SvZ9X0iNQZFpeTlZyY81CspphQmiATv11KAWnkQOf2PcPVijZV/I995NrVEH",
-	"R9i1GiIKtUyPWsxNrAU4H2skoWpwM2SAZ54mRmt0h0aoCDW6aMAGob1wPooZgYsClMIQRPQi1iYI3yIl",
-	"GIz23EUkB/Ya6R7pJyJPh8R96kTn8KHFxChyeuGV6ogwVfvCxzPfOf1KekQtCIPvSKGYQ0icThOevpCX",
-	"sLAe9EfvPwDN8LVaZuL1QuCDQtRBxDpL1Mw6Qi2saUxkrFcQ8QO/4GGp9F404BZiTiZiEHMkFBAjNm3M",
-	"Bb5x0MXak/n7sMhOu1hzs+T12XeYT0PZduKzdgJCseZBf/BDCjwDY1G/olvO0do3S7+cdFHcG2+Bqda+",
-	"AeMEdRaD5GWWa3PqM4NWD73eEjtCNPkM0BjBWH6KixZlJUMk42a87dYbdos8ax3TL9e/X4jLPJptZqBL",
-	"TDnXSBbPl+sLuWJcVrfD2sUKwN0Q4SefUCUVr2j5FtDJU9IkE7EJu5hfo6YfEAARLPjduBDBKdyaKUSI",
-	"XVgb4h3NMC9kot0elT88Sq4hRFnJjsxOttLoatUh8xcom5qcepMyo7fCcdBsw/ksv9Fbk92kM3ItJWht",
-	"WCNgL9eST8EGLJ7hWSXeVNYFzoU2obWwEDxDTJfdCU/9i1q0OeVumaUsL6Fz9VB1ZOLimoWQIU0QCImd",
-	"IhXI+nn6vDKs1ODvvcYXH2/IykrWMbahKkseGuEDNK3FkfJN6Y1W6SuXTvk2Z1vuoSIELSt5haC37LQL",
-	"SN+F1YZlMYQlh5XVsga7I1l6/jPuhTVNTCyteON5x7yG8v6zwRVHhmuWP8mVltgO/wwYAlf0qaVa8ysu",
-	"ssEZN/VJc7lJ5E1ACuL08lwW8h4pZCmMR0ejMaf0LTpojazk29F49JY5gFgnDsv7o5L3GcosphkmQx5u",
-	"POfM7M8Yf2N4G1ff4/H4Ky7+ze6dKd7u3rvKcjI++lKGAXK5cW6moLe7g56upiniZHfEcP/qC/lDpujr",
-	"Advuk+vtJavbzca63RT+XV88bojq9q6/K2TomgZosXdf9EkUqn5Z/dwfSwGkY/Sd14t/rfabFthv+k+k",
-	"DvvXE17+hdGbWtujpmu/hf9heZ6Mf9wdMPw9csDRHpieX/I57vh4d9yLK2IK3APh+k39AE2Xj42dXbf3",
-	"qdL3/T8BAAD//w==",
+	"5FdPb+O2E/0qBH8/oIdqbSebHqpbdtsUabdpkGx6CYJiTI4t7lKkOqTiuIG+ezGkrfhfai9QJAv0JpGa",
+	"mcc3M2+oR6l83XiHLgZZPkrC0HgXML28A32Ff7YYIr8p7yK69AhNY42CaLwbNuTHFutvPwXveC+oCmvg",
+	"p/8TTmQp/zd8CjHMu2F4ma1k13WF1BgUmYbdyVJ+rFBQDitMEDXYiacatfAksvkb4+7BGi27Qr73bmKN",
+	"enGEbaMholCL8KjFzMRKgPOxQhKqAjdFBnjmaWy0RvfSCBWhRhcN2CC0F85HMSVwUYBSGIKIXsTKBOEb",
+	"pASD0Z67iOTAXiPdI/1I5OklcZ860Tp8aDAxihxeeKVaIkzZvvDxzLdOv1I9ohaEwbekUMwgJE4nCU9X",
+	"yEuYWw/6o/cfgKb4Wi0z9nou8EEh6iBilUvUTFtCLaypTWSsVxDxA7/gy1LpvajBzcWMTMQgZkgoIEas",
+	"m5gTfOOgjZUn89fLIjttY8XNkv2z7jCfhrLsxI12AkKxokG/80MyPANjUb+iWs7Q2jcLvRy3Udwbb4Gp",
+	"1r4G4wS1FoNkNwvfHPrMoNV9rzfEihBNngEaIxjLT3HeoCxliGTclI/deMNqkb9axfTz9W8X4jLvZpnp",
+	"6RITjjWQxaa7rpBLxmV52/sulgDuegs//oQqVfGSli8BnTQlfWQi1mEf8yvUdD0CIII5vxsXIjiFOyOF",
+	"CLENK1t8oilmRyba3VZ54VFyDiHKUrZk9rKVdpde+8jPUDYxOfQ6ZUbvhOOg3oVzI77RO4PdpBm5EhK0",
+	"NlwjYC9Xgk/ABiw28CwDr1fWBc6ENqGxMBf8hZgsuhOe+he1aHLI/WWWomxD5+yhasnE+TUXQoY0RiAk",
+	"VoqUIOtnaXkpWKnB33uNW4s3ZGUpqxibUA6HvDXAB6gbiwPl66E3WqVVTp3yTY62OENJCFqW8gpB7zhp",
+	"G5C+CcsDy6I3Swory0UO9lty6fnPeBDW9GFiackbf3fMPpT3nw0uOTKcs7wkl7XEcvhHwBA4o08t1Zhf",
+	"cJ4FzriJTzWXm0TeBKQgTi/PZSHvkUIuhdHgaDDikL5BB42RpXw7GA3eMgcQq8Th8P5oyOcMw2UxWYzp",
+	"qb/0nDO5P6T1Xxnk2gX4eHSyXYOsuKCUb11Ml4DsNA2Ck9HRc4LS+x2ujbhk9Ha/0dMtMlmc7Lfor0pd",
+	"Ib8bjfYb7Lr6rXaCLG/Xe+B2o9juuuJxrQBu77q7Qoa2roHmPc3P1+KCVUY8xbidpp8w7srR6B/m7RfP",
+	"2dwMu+fsvgb6r6Y/SdTe7B+mYF1qX1VtZz8r2aIA0oXnndfzfy3368OqW58UkVrsXq/w8s+mXq+1A3K6",
+	"8gP/FZfnyej7/Qb9fz4bHB2AafN3jO2Oj/fbbV3mk+EBCFf/qb4ezT14/ndd93cAAAD//w==",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

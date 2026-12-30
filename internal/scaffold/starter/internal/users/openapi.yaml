@@ -64,6 +64,24 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/InternalServerError'
+    delete:
+      operationId: deleteMe
+      summary: Delete the authenticated user's account
+      security:
+        - bearerAuth:
+            - profile:write
+        - cookieAuth: []
+      responses:
+        '204':
+          description: The account was deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 components:
   securitySchemes:
     bearerAuth:

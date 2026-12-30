@@ -166,6 +166,21 @@ func (h *HTTP) UpdateMe(
 	return api.UpdateMe200JSONResponse(toAPIProfile(profile)), nil
 }
 
+// DeleteMe deletes the authenticated user's local account.
+func (h *HTTP) DeleteMe(
+	ctx context.Context,
+	_ api.DeleteMeRequestObject,
+) (api.DeleteMeResponseObject, error) {
+	actor, err := identity.FromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.users.DeleteMe(ctx, actor); err != nil {
+		return nil, err
+	}
+	return api.DeleteMe204Response{}, nil
+}
+
 func toAPIProfile(profile domain.Profile) api.Profile {
 	result := api.Profile{Id: profile.ID}
 	if profile.DisplayName != "" {

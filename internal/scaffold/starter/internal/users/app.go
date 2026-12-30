@@ -15,6 +15,7 @@ import (
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/store"
+	"example.com/you/framework/outbox"
 )
 
 // Config configures the users application.
@@ -24,6 +25,7 @@ type Config struct {
 	RequestTimeout    time.Duration
 	WriteRateBurst    int
 	WriteRateInterval time.Duration
+	Outbox            outbox.Config
 }
 
 // App assembles the users store, domain and ingress.
@@ -37,7 +39,11 @@ func New(pool *pgxpool.Pool, cfg Config) (*App, error) {
 	if pool == nil {
 		return nil, errors.New("users: nil pool")
 	}
-	repo := store.New(pool)
+	outboxConfig, err := outbox.Normalize(cfg.Outbox)
+	if err != nil {
+		return nil, fmt.Errorf("users: %w", err)
+	}
+	repo := store.New(pool, outboxConfig)
 	service := domain.New(repo, repo, domain.NewPolicy())
 	handlers, err := ingress.New(service, ingress.Config{
 		Credentials:       cfg.Credentials,

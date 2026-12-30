@@ -109,6 +109,7 @@ func (h *host) buildRouter(ctx context.Context, opts hostOptions, mcpMetrics *te
 
 	usersApp, err := users.New(h.pool, users.Config{
 		Credentials: identity.BrowserAndAPICredentials(services.Browser, services.Access),
+		Outbox:      h.cfg.Outbox,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create users app: %w", err)

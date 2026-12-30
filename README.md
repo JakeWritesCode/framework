@@ -2,8 +2,8 @@
 
 A Go starter for building apps that share a Postgres database. The bundled
 `users` app includes migrations, OIDC browser sign-in, signed API and MCP
-access-token verification, profile read/update endpoints and host telemetry.
-The scaffolding CLI and account deletion flow are future work.
+access-token verification, profile read/update/delete endpoints, a
+transactional outbox and host telemetry. The scaffolding CLI is future work.
 
 ## Run the starter
 
@@ -45,7 +45,9 @@ http://127.0.0.1:8080/auth/login?return=/v1/users/me
 ```
 
 Plain `http://127.0.0.1:8080/auth/login` lands on `/` after sign-in. `/healthz`
-checks the process and `/readyz` requires the migrated schema. Stop `serve`
+checks the process and `/readyz` requires the migrated schema. Account deletion
+writes `users.deleted.v1` to the outbox: `OUTBOX_MODE=pending` is the example
+default, while `OUTBOX_MODE=local_only` records bounded local-only rows. Stop `serve`
 with SIGTERM or Ctrl-C so in-flight requests drain; `docker compose down`
 stops Postgres without deleting its volume.
 

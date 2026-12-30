@@ -65,11 +65,11 @@ func (h *HTTP) requestDeadline(next http.Handler) http.Handler {
 
 func (h *HTTP) throttleWrites(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPatch || r.URL.Path != "/v1/users/me" {
+		if (r.Method != http.MethodPatch && r.Method != http.MethodDelete) || r.URL.Path != "/v1/users/me" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		key := clientAddress(r) + ":PATCH:/v1/users/me"
+		key := clientAddress(r) + ":" + r.Method + ":/v1/users/me"
 		if !h.writeLimiter.allow(key) {
 			w.Header().Set("Retry-After", "1")
 			h.writeProblem(w, r, problem.New(http.StatusTooManyRequests, "Too many requests."))

@@ -56,14 +56,21 @@ type ProfileRepository interface {
 
 // Service implements the users use cases.
 type Service struct {
-	profiles ProfileRepository
-	accounts AccountRepository
-	policy   OnboardingPolicy
+	profiles       ProfileRepository
+	accounts       AccountRepository
+	policy         OnboardingPolicy
+	deletionPolicy DeletionPolicy
 }
 
 // New creates a users domain service.
 func New(profiles ProfileRepository, accounts AccountRepository, policy OnboardingPolicy) *Service {
-	return &Service{profiles: profiles, accounts: accounts, policy: policy}
+	deletionPolicy, _ := policy.(DeletionPolicy)
+	return &Service{
+		profiles:       profiles,
+		accounts:       accounts,
+		policy:         policy,
+		deletionPolicy: deletionPolicy,
+	}
 }
 
 // Me returns the profile belonging to the authenticated actor.

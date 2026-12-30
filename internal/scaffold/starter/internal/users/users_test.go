@@ -27,7 +27,9 @@ import (
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress/api"
+	"example.com/you/framework/outbox"
 	"example.com/you/framework/problem"
+	"example.com/you/framework/telemetry"
 )
 
 const (
@@ -139,7 +141,7 @@ func withUsersConfig(t *testing.T, mutateConfig func(*Config), fn func(*fixture)
 			t.Fatalf("mount MCP: %v", err)
 		}
 
-		server.Config.Handler = router
+		server.Config.Handler = telemetry.RequestID(router)
 		server.Start()
 		listenerOpen = false
 		t.Cleanup(server.Close)
@@ -1733,6 +1735,402 @@ func TestUpdateProfileDeadlineReturnsTimeoutAndLeavesRowUnchanged(t *testing.T) 
 		}
 		if got := profileDisplayName(t, f, f.actor.UserID); got != "Ada Lovelace" {
 			t.Fatalf("deadline PATCH changed display name to %q", got)
+		}
+	})
+}
+
+func deleteProfileRequest(
+	t *testing.T,
+	f *fixture,
+	token string,
+	cookies []*http.Cookie,
+	origin string,
+	requestID string,
+) (*http.Response, []byte) {
+	t.Helper()
+	resp, body, err := deleteProfile(f, token, cookies, origin, requestID)
+	if err != nil {
+		t.Fatalf("DELETE profile request: %v", err)
+	}
+	return resp, body
+}
+
+func deleteProfile(
+	f *fixture,
+	token string,
+	cookies []*http.Cookie,
+	origin string,
+	requestID string,
+) (*http.Response, []byte, error) {
+	req, err := http.NewRequest(http.MethodDelete, f.baseURL+"/v1/users/me", nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	if requestID != "" {
+		req.Header.Set(telemetry.RequestIDHeader, requestID)
+	}
+	addBrowserCookies(req, cookies)
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, nil, err
+	}
+	return resp, body, nil
+}
+
+type outboxRow struct {
+	ID            string
+	Type          string
+	Payload       string
+	CorrelationID string
+	Status        string
+	OccurredAt    time.Time
+	ExpiresAt     *time.Time
+}
+
+func outboxRows(t *testing.T, f *fixture) []outboxRow {
+	t.Helper()
+	rows, err := f.pool.Query(
+		context.Background(),
+		`SELECT id::text, type, payload::text, correlation_id, status, occurred_at, expires_at
+		 FROM outbox_events ORDER BY occurred_at`,
+	)
+	if err != nil {
+		t.Fatalf("query outbox events: %v", err)
+	}
+	defer rows.Close()
+	var events []outboxRow
+	for rows.Next() {
+		var event outboxRow
+		if err := rows.Scan(
+			&event.ID,
+			&event.Type,
+			&event.Payload,
+			&event.CorrelationID,
+			&event.Status,
+			&event.OccurredAt,
+			&event.ExpiresAt,
+		); err != nil {
+			t.Fatalf("scan outbox event: %v", err)
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate outbox events: %v", err)
+	}
+	return events
+}
+
+func TestDeleteMePendingAndLocalOnlyOutbox(t *testing.T) {
+	t.Run("pending delivery default", func(t *testing.T) {
+		withUsers(t, func(f *fixture) {
+			f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+			login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+			defer func() {
+				_ = login.callbackResp.Body.Close()
+			}()
+			_, body := browserGetMe(t, f, login.finalCookies)
+			var profile api.Profile
+			if err := json.Unmarshal(body, &profile); err != nil {
+				t.Fatalf("decode profile: %v", err)
+			}
+			resp, responseBody := deleteProfileRequest(
+				t, f, "", login.finalCookies, f.baseURL, "delete-pending-req",
+			)
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("DELETE status = %d, want 204: %s", resp.StatusCode, responseBody)
+			}
+			if len(responseBody) != 0 {
+				t.Fatalf("204 response body = %q, want empty", responseBody)
+			}
+			events := outboxRows(t, f)
+			if len(events) != 1 {
+				t.Fatalf("outbox event count = %d, want 1", len(events))
+			}
+			event := events[0]
+			if event.Type != "users.deleted.v1" || event.Status != "pending" {
+				t.Fatalf("outbox event = %+v", event)
+			}
+			if event.CorrelationID != "delete-pending-req" {
+				t.Fatalf("correlation_id = %q, want delete-pending-req", event.CorrelationID)
+			}
+			if event.ExpiresAt != nil {
+				t.Fatalf("pending event expires_at = %v, want null", event.ExpiresAt)
+			}
+			var payload struct {
+				UserID string `json:"user_id"`
+			}
+			if err := json.Unmarshal([]byte(event.Payload), &payload); err != nil {
+				t.Fatalf("decode event payload: %v", err)
+			}
+			if payload.UserID != profile.Id {
+				t.Fatalf("event user_id = %q, want %q", payload.UserID, profile.Id)
+			}
+		})
+	})
+
+	t.Run("explicit local-only mode", func(t *testing.T) {
+		withUsersConfig(t, func(cfg *Config) {
+			cfg.Outbox = outbox.Config{
+				Mode:           outbox.ModeLocalOnly,
+				LocalRetention: time.Hour,
+			}
+		}, func(f *fixture) {
+			f.SeedProfile(t, f.actor, "Ada Lovelace")
+			token := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+			resp, body := deleteProfileRequest(t, f, token, nil, "", "delete-local-req")
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("DELETE status = %d, want 204: %s", resp.StatusCode, body)
+			}
+			events := outboxRows(t, f)
+			if len(events) != 1 {
+				t.Fatalf("outbox event count = %d, want 1", len(events))
+			}
+			event := events[0]
+			if event.Type != "users.deleted.v1" || event.Status != "local_only" {
+				t.Fatalf("outbox event = %+v", event)
+			}
+			if event.CorrelationID != "delete-local-req" {
+				t.Fatalf("correlation_id = %q, want delete-local-req", event.CorrelationID)
+			}
+			if event.ExpiresAt == nil {
+				t.Fatal("local-only event has no expires_at")
+			}
+			if got := event.ExpiresAt.Sub(event.OccurredAt); got < 59*time.Minute || got > 61*time.Minute {
+				t.Fatalf("local-only retention = %s, want about 1h", got)
+			}
+		})
+	})
+}
+
+func TestDeleteMeInvalidatesAccessAndPreventsReenrollment(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+		loginOne := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = loginOne.callbackResp.Body.Close()
+		}()
+		loginTwo := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = loginTwo.callbackResp.Body.Close()
+		}()
+		_, body := browserGetMe(t, f, loginOne.finalCookies)
+		var profile api.Profile
+		if err := json.Unmarshal(body, &profile); err != nil {
+			t.Fatalf("decode profile: %v", err)
+		}
+		readToken := f.apiToken(t, "ada-sub", identity.APIScopeProfileRead)
+		writeToken := f.apiWriteToken(t, "ada-sub", identity.APIScopeProfileWrite)
+		mcpToken := f.mcpToken(t, "ada-sub", identity.MCPScopeProfileRead)
+
+		readResp, readBody := deleteProfileRequest(t, f, readToken, nil, "", "")
+		if readResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("read-only DELETE status = %d, want 403: %s", readResp.StatusCode, readBody)
+		}
+		if events := outboxRows(t, f); len(events) != 0 {
+			t.Fatalf("read-only DELETE emitted %d events", len(events))
+		}
+
+		resp, responseBody := deleteProfileRequest(
+			t, f, writeToken, nil, "", "delete-access-req",
+		)
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("DELETE status = %d, want 204: %s", resp.StatusCode, responseBody)
+		}
+		if events := outboxRows(t, f); len(events) != 1 {
+			t.Fatalf("outbox event count = %d, want 1", len(events))
+		}
+
+		for i, cookies := range [][]*http.Cookie{loginOne.finalCookies, loginTwo.finalCookies} {
+			sessionResp, sessionBody := browserGetMe(t, f, cookies)
+			if sessionResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("old session %d status = %d, want 401: %s", i, sessionResp.StatusCode, sessionBody)
+			}
+		}
+		apiResp, apiBody := apiProfileRequest(t, f, writeToken, nil)
+		if apiResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("old bearer status = %d, want 401: %s", apiResp.StatusCode, apiBody)
+		}
+		mcpResp, mcpBody := mcpRawRequest(t, f, mcpToken, nil)
+		if mcpResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("old MCP bearer status = %d, want 401: %s", mcpResp.StatusCode, mcpBody)
+		}
+
+		blockedCookies, blockedCallbackURL, err := startBrowserLogin(f, "ada-sub", "/v1/users/me")
+		if err != nil {
+			t.Fatalf("start fresh login: %v", err)
+		}
+		_, blockedResp, err := completeBrowserLogin(f, blockedCookies, blockedCallbackURL)
+		if err != nil {
+			t.Fatalf("fresh login callback: %v", err)
+		}
+		wantProblemStatus(t, blockedResp, http.StatusForbidden)
+		_ = blockedResp.Body.Close()
+
+		var profiles int
+		if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM profiles").Scan(&profiles); err != nil {
+			t.Fatalf("count profiles: %v", err)
+		}
+		if profiles != 0 {
+			t.Fatalf("profiles after delete = %d, want 0", profiles)
+		}
+		var blocked bool
+		var userID *string
+		var version int64
+		if err := f.pool.QueryRow(
+			context.Background(),
+			`SELECT blocked_at IS NOT NULL, user_id::text, session_version
+			 FROM identity_bindings WHERE issuer = $1 AND subject = $2`,
+			f.provider.Issuer,
+			"ada-sub",
+		).Scan(&blocked, &userID, &version); err != nil {
+			t.Fatalf("read retained binding: %v", err)
+		}
+		if !blocked || userID != nil || version != 1 {
+			t.Fatalf("binding after delete: blocked=%v user_id=%v version=%d", blocked, userID, version)
+		}
+		if events := outboxRows(t, f); len(events) != 1 {
+			t.Fatalf("outbox events after fresh login = %d, want 1", len(events))
+		}
+	})
+}
+
+func TestDeleteMeRollsBackWhenOutboxInsertFails(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+		login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = login.callbackResp.Body.Close()
+		}()
+		_, body := browserGetMe(t, f, login.finalCookies)
+		var profile api.Profile
+		if err := json.Unmarshal(body, &profile); err != nil {
+			t.Fatalf("decode profile: %v", err)
+		}
+		apiToken := f.apiWriteToken(t, "ada-sub", identity.APIScopeProfileRead, identity.APIScopeProfileWrite)
+		f.Exec(t, `CREATE OR REPLACE FUNCTION fail_outbox_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				RAISE EXCEPTION 'forced outbox failure';
+			END $$`)
+		f.Exec(t, `CREATE TRIGGER fail_outbox_insert BEFORE INSERT ON outbox_events
+			FOR EACH ROW EXECUTE FUNCTION fail_outbox_insert()`)
+
+		resp, responseBody := deleteProfileRequest(
+			t, f, "", login.finalCookies, f.baseURL, "delete-rollback-req",
+		)
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("failed DELETE status = %d, want 500: %s", resp.StatusCode, responseBody)
+		}
+		if resp.Header.Get("Content-Type") != problem.ContentType {
+			t.Fatalf("failed DELETE Content-Type = %q", resp.Header.Get("Content-Type"))
+		}
+		for _, leaked := range []string{"outbox_events", "forced outbox failure", "SQLSTATE"} {
+			if strings.Contains(string(responseBody), leaked) {
+				t.Fatalf("failed DELETE leaked %q: %s", leaked, responseBody)
+			}
+		}
+		if events := outboxRows(t, f); len(events) != 0 {
+			t.Fatalf("failed DELETE left %d outbox events", len(events))
+		}
+		var displayName string
+		var blocked bool
+		var version int64
+		if err := f.pool.QueryRow(
+			context.Background(),
+			`SELECT p.display_name, b.blocked_at IS NOT NULL, b.session_version
+			 FROM profiles p JOIN identity_bindings b ON b.user_id = p.id
+			 WHERE p.id = $1::uuid`,
+			profile.Id,
+		).Scan(&displayName, &blocked, &version); err != nil {
+			t.Fatalf("read rolled-back account: %v", err)
+		}
+		if displayName != "Ada Lovelace" || blocked || version != 0 {
+			t.Fatalf("rollback state: name=%q blocked=%v version=%d", displayName, blocked, version)
+		}
+
+		sessionResp, sessionBody := browserGetMe(t, f, login.finalCookies)
+		if sessionResp.StatusCode != http.StatusOK {
+			t.Fatalf("old session after failed delete = %d, want 200: %s", sessionResp.StatusCode, sessionBody)
+		}
+		apiResp, apiBody := apiProfileRequest(t, f, apiToken, nil)
+		if apiResp.StatusCode != http.StatusOK {
+			t.Fatalf("old bearer after failed delete = %d, want 200: %s", apiResp.StatusCode, apiBody)
+		}
+
+		f.Exec(t, "DROP TRIGGER fail_outbox_insert ON outbox_events")
+		retryResp, retryBody := deleteProfileRequest(t, f, apiToken, nil, "", "delete-retry-req")
+		if retryResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("retry DELETE status = %d, want 204: %s", retryResp.StatusCode, retryBody)
+		}
+		if events := outboxRows(t, f); len(events) != 1 || events[0].CorrelationID != "delete-retry-req" {
+			t.Fatalf("retry outbox events = %+v", events)
+		}
+	})
+}
+
+func TestConcurrentDeleteMeEmitsOneEvent(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		token := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+		start := make(chan struct{})
+		type result struct {
+			status int
+			body   string
+		}
+		results := make(chan result, 2)
+		var wg sync.WaitGroup
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func(index int) {
+				defer wg.Done()
+				<-start
+				resp, body, err := deleteProfile(
+					f, token, nil, "", "delete-concurrent-"+fmt.Sprint(index),
+				)
+				if err != nil {
+					results <- result{status: 0, body: err.Error()}
+					return
+				}
+				results <- result{status: resp.StatusCode, body: string(body)}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		close(results)
+		successes := 0
+		for result := range results {
+			switch result.status {
+			case http.StatusNoContent:
+				successes++
+			case http.StatusUnauthorized, http.StatusNotFound:
+			default:
+				t.Fatalf("concurrent DELETE status = %d: %s", result.status, result.body)
+			}
+		}
+		if successes != 1 {
+			t.Fatalf("concurrent DELETE successes = %d, want 1", successes)
+		}
+		if events := outboxRows(t, f); len(events) != 1 {
+			t.Fatalf("concurrent DELETE emitted %d events, want 1", len(events))
+		}
+		var profiles int
+		if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM profiles").Scan(&profiles); err != nil {
+			t.Fatalf("count profiles: %v", err)
+		}
+		if profiles != 0 {
+			t.Fatalf("profiles after concurrent delete = %d, want 0", profiles)
 		}
 	})
 }

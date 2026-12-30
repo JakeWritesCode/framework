@@ -28,6 +28,8 @@ func classifyError(err error) problem.Problem {
 		return problem.New(http.StatusUnauthorized, "Authentication is required.")
 	case errors.Is(err, context.DeadlineExceeded):
 		return problem.New(http.StatusGatewayTimeout, "The request timed out.")
+	case errors.Is(err, domain.ErrDeletionDenied):
+		return problem.New(http.StatusForbidden, "Account deletion is not allowed.")
 	case errors.Is(err, domain.ErrConflict):
 		return problem.New(http.StatusConflict, "The profile could not be updated because of a conflict.")
 	case errors.Is(err, domain.ErrProfileNotFound):

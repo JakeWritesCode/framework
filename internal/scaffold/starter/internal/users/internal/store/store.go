@@ -5,22 +5,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"example.com/you/framework/internal/scaffold/starter/internal/users/events"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
+	"example.com/you/framework/outbox"
+	"example.com/you/framework/telemetry"
 )
 
 // Store reads and writes users data in PostgreSQL.
 type Store struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	outbox outbox.Config
 }
 
 // New creates a users store over the host pool.
-func New(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
+func New(pool *pgxpool.Pool, configs ...outbox.Config) *Store {
+	cfg := outbox.Config{}
+	if len(configs) > 0 {
+		cfg = configs[0]
+	}
+	normalized, err := outbox.Normalize(cfg)
+	if err != nil {
+		normalized, _ = outbox.Normalize(outbox.Config{})
+	}
+	return &Store{pool: pool, outbox: normalized}
 }
 
 // Profile loads a profile by local user ID.
@@ -68,4 +82,48 @@ func (s *Store) UpdateProfile(ctx context.Context, userID string, displayName st
 		return domain.Profile{}, fmt.Errorf("update profile: %w", err)
 	}
 	return profile, nil
+}
+
+// DeleteAccount atomically blocks the identity binding, removes the profile and
+// inserts one users.deleted.v1 outbox event.
+func (s *Store) DeleteAccount(ctx context.Context, userID string, fact events.UserDeletedV1) error {
+	if strings.TrimSpace(userID) == "" || fact.UserID != userID {
+		return errors.New("delete account: incomplete deletion fact")
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(
+			ctx,
+			`UPDATE identity_bindings
+			 SET blocked_at = COALESCE(blocked_at, now()),
+			     session_version = session_version + 1
+			 WHERE user_id = $1::uuid`,
+			userID,
+		)
+		if err != nil {
+			return fmt.Errorf("block identity binding: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("delete account: %w", domain.ErrProfileNotFound)
+		}
+		tag, err = tx.Exec(ctx, "DELETE FROM profiles WHERE id = $1::uuid", userID)
+		if err != nil {
+			return fmt.Errorf("delete profile: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("delete account: %w", domain.ErrProfileNotFound)
+		}
+		envelope, err := outbox.NewEnvelope(
+			events.UserDeletedV1Type,
+			fact,
+			time.Now().UTC(),
+			telemetry.RequestIDFromContext(ctx),
+		)
+		if err != nil {
+			return fmt.Errorf("create deletion event: %w", err)
+		}
+		if err := outbox.Insert(ctx, tx, s.outbox, envelope); err != nil {
+			return fmt.Errorf("insert deletion event: %w", err)
+		}
+		return nil
+	})
 }

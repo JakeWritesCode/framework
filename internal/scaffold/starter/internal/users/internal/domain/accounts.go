@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"example.com/you/framework/identity"
+	"example.com/you/framework/internal/scaffold/starter/internal/users/events"
 )
 
 // AccountRepository persists local profiles and identity bindings.
@@ -16,11 +17,20 @@ type AccountRepository interface {
 	ActiveAccount(ctx context.Context, issuer, subject string) (identity.Account, error)
 	DisableAccount(ctx context.Context, userID string) error
 	ReactivateAccount(ctx context.Context, userID string) error
+	DeleteAccount(ctx context.Context, userID string, fact events.UserDeletedV1) error
 }
+
+// ErrDeletionDenied means project policy rejected an account deletion.
+var ErrDeletionDenied = errors.New("profile deletion denied")
 
 // OnboardingPolicy decides whether a verified provider identity may onboard.
 type OnboardingPolicy interface {
 	AllowOnboarding(ctx context.Context, external identity.ExternalIdentity) error
+}
+
+// DeletionPolicy decides whether the authenticated actor may delete its account.
+type DeletionPolicy interface {
+	AllowDeletion(ctx context.Context, actor identity.Actor) error
 }
 
 // Policy is the editable default project account policy.
@@ -33,6 +43,11 @@ func NewPolicy() Policy {
 
 // AllowOnboarding admits verified provider identities into the local account directory.
 func (Policy) AllowOnboarding(context.Context, identity.ExternalIdentity) error {
+	return nil
+}
+
+// AllowDeletion admits deletion of the authenticated actor's local account.
+func (Policy) AllowDeletion(context.Context, identity.Actor) error {
 	return nil
 }
 
@@ -76,6 +91,22 @@ func (s *Service) ActiveAccount(
 		return identity.Account{}, fmt.Errorf("users: active account: %w", err)
 	}
 	return account, nil
+}
+
+// DeleteMe enforces deletion policy and removes the local account with an
+// atomic users.deleted.v1 outbox fact.
+func (s *Service) DeleteMe(ctx context.Context, actor identity.Actor) error {
+	if s.deletionPolicy == nil {
+		return fmt.Errorf("users: delete me: %w", ErrDeletionDenied)
+	}
+	if err := s.deletionPolicy.AllowDeletion(ctx, actor); err != nil {
+		return fmt.Errorf("users: delete me: %w: %w", ErrDeletionDenied, err)
+	}
+	fact := events.UserDeletedV1{UserID: actor.UserID}
+	if err := s.accounts.DeleteAccount(ctx, actor.UserID, fact); err != nil {
+		return fmt.Errorf("users: delete me: %w", err)
+	}
+	return nil
 }
 
 // DisableAccount blocks the account binding and increments its session version.
