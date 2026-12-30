@@ -10,9 +10,12 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -26,6 +29,22 @@ const (
 	// OapiCodegenVersion matches the framework's pinned OpenAPI generator.
 	OapiCodegenVersion = "v2.8.0"
 )
+
+// Migration describes one starter migration allocated into a project.
+type Migration struct {
+	Source string
+	Target string
+}
+
+// AddResult reports files written and the host wiring instructions to apply.
+type AddResult struct {
+	ModulePath string
+	Files      []string
+	Migrations []Migration
+	Wiring     string
+}
+
+var migrationFilePattern = regexp.MustCompile(`^([0-9]+)_.*\.sql$`)
 
 type goModInfo struct {
 	Module struct {
@@ -65,6 +84,57 @@ func Init(ctx context.Context, dir string) error {
 	if err := preflight(root, files); err != nil {
 		return err
 	}
+	return installFiles(ctx, root, info, files)
+}
+
+// AddUsers installs the bundled users app into an existing Go module rooted at
+// dir, allocating the next available Goose migration numbers. Hand-written host,
+// config, and deployment files are left untouched; host wiring is returned.
+func AddUsers(ctx context.Context, dir string) (AddResult, error) {
+	var result AddResult
+	if dir == "" {
+		dir = "."
+	}
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		return result, fmt.Errorf("resolve project directory: %w", err)
+	}
+	info, err := readGoMod(ctx, root)
+	if err != nil {
+		return result, err
+	}
+	if err := validateModulePath(info.Module.Path); err != nil {
+		return result, err
+	}
+	rendered, err := renderStarter(info.Module.Path)
+	if err != nil {
+		return result, err
+	}
+	files, migrations, err := planAddUsers(root, rendered)
+	if err != nil {
+		return result, err
+	}
+	if err := preflight(root, files); err != nil {
+		return result, err
+	}
+	if err := installFiles(ctx, root, info, files); err != nil {
+		return result, err
+	}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	result = AddResult{
+		ModulePath: info.Module.Path,
+		Files:      names,
+		Migrations: migrations,
+		Wiring:     addUsersWiring(info.Module.Path, migrations),
+	}
+	return result, nil
+}
+
+func installFiles(ctx context.Context, root string, info goModInfo, files map[string][]byte) error {
 	version, err := frameworkVersion(ctx, root, info)
 	if err != nil {
 		return err
@@ -89,16 +159,16 @@ func Init(ctx context.Context, dir string) error {
 		if success {
 			return
 		}
-		for _, path := range writtenFiles {
-			_ = os.Remove(path)
+		for _, written := range writtenFiles {
+			_ = os.Remove(written)
 		}
 		dirs := make([]string, 0, len(createdDirs))
-		for path := range createdDirs {
-			dirs = append(dirs, path)
+		for createdDir := range createdDirs {
+			dirs = append(dirs, createdDir)
 		}
 		sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
-		for _, path := range dirs {
-			_ = os.Remove(path)
+		for _, createdDir := range dirs {
+			_ = os.Remove(createdDir)
 		}
 		_ = os.WriteFile(modPath, originalMod, 0o644)
 		if hadSum {
@@ -109,14 +179,7 @@ func Init(ctx context.Context, dir string) error {
 	}()
 
 	editArgs := []string{"mod", "edit"}
-	haveFrameworkRequire := false
-	for _, require := range info.Require {
-		if require.Path == FrameworkModule && require.Version != "" {
-			haveFrameworkRequire = true
-			break
-		}
-	}
-	if !haveFrameworkRequire {
+	if !hasRequire(info, FrameworkModule) {
 		editArgs = append(editArgs, "-require="+FrameworkModule+"@"+version)
 	}
 	if !hasTool(info, FrameworkModule+"/cmd/framework") {
@@ -156,6 +219,123 @@ func Init(ctx context.Context, dir string) error {
 	}
 	success = true
 	return nil
+}
+
+func planAddUsers(root string, rendered map[string][]byte) (map[string][]byte, []Migration, error) {
+	files := make(map[string][]byte)
+	var migrationSources []string
+	for name, data := range rendered {
+		switch {
+		case strings.HasPrefix(name, "internal/users/"):
+			files[name] = data
+		case strings.HasPrefix(name, "internal/progress/"):
+			files[name] = data
+		case name == "internal/db/migrations/migrations.go":
+			// handled conditionally below
+		case strings.HasPrefix(name, "internal/db/migrations/") && strings.HasSuffix(name, ".sql"):
+			migrationSources = append(migrationSources, name)
+		}
+	}
+	sort.Strings(migrationSources)
+
+	migrationsDir := filepath.Join(root, "internal", "db", "migrations")
+	next, width, err := nextMigrationNumber(migrationsDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	migrations := make([]Migration, 0, len(migrationSources))
+	for _, source := range migrationSources {
+		base := path.Base(source)
+		index := strings.IndexByte(base, '_')
+		if index < 0 {
+			return nil, nil, fmt.Errorf("framework add: invalid starter migration %q", source)
+		}
+		suffix := base[index+1:]
+		target := fmt.Sprintf("internal/db/migrations/%0*d_%s", width, next, suffix)
+		files[target] = rendered[source]
+		migrations = append(migrations, Migration{Source: source, Target: target})
+		next++
+	}
+
+	migrationPackage := filepath.Join(migrationsDir, "migrations.go")
+	info, statErr := os.Lstat(migrationPackage)
+	switch {
+	case errors.Is(statErr, os.ErrNotExist):
+		files["internal/db/migrations/migrations.go"] = rendered["internal/db/migrations/migrations.go"]
+	case statErr != nil:
+		return nil, nil, fmt.Errorf("framework add: inspect migrations.go: %w", statErr)
+	case !info.Mode().IsRegular():
+		return nil, nil, errors.New("framework add: internal/db/migrations/migrations.go is not a regular file")
+	}
+	return files, migrations, nil
+}
+
+func nextMigrationNumber(dir string) (int, int, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 1, 5, nil
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("framework add: inspect migrations: %w", err)
+	}
+	maxVersion := 0
+	width := 5
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		match := migrationFilePattern.FindStringSubmatch(entry.Name())
+		if match == nil {
+			continue
+		}
+		version, err := strconv.Atoi(match[1])
+		if err != nil {
+			continue
+		}
+		if len(match[1]) > width {
+			width = len(match[1])
+		}
+		if version > maxVersion {
+			maxVersion = version
+		}
+	}
+	return maxVersion + 1, width, nil
+}
+
+func addUsersWiring(modulePath string, migrations []Migration) string {
+	var builder strings.Builder
+	builder.WriteString("Added users app. Hand-written host, config, and deployment files were left untouched.\n\n")
+	builder.WriteString("Migrations added:\n")
+	for _, migration := range migrations {
+		builder.WriteString("  " + migration.Target + "\n")
+	}
+	builder.WriteString("\nHost wiring changes:\n")
+	builder.WriteString("\nImports:\n")
+	builder.WriteString("  \"example.com/you/framework/identity\"\n")
+	builder.WriteString("  \"example.com/you/framework/outbox\"\n")
+	builder.WriteString("  \"" + modulePath + "/internal/db/migrations\"\n")
+	builder.WriteString("  \"" + modulePath + "/internal/users\"\n")
+	builder.WriteString("\nDatabase and readiness:\n")
+	builder.WriteString("  migrations.Up(ctx, pool)\n")
+	builder.WriteString("  migrations.Ready(ctx, pool)\n")
+	builder.WriteString("\nConfig:\n")
+	builder.WriteString("  add outbox.Config settings (OUTBOX_MODE, OUTBOX_LOCAL_RETENTION, relay settings)\n")
+	builder.WriteString("  schedule an outbox.Relay worker in the host lifetime if events should be delivered\n")
+	builder.WriteString("\nApp construction and registration:\n")
+	builder.WriteString("  usersApp, err := users.New(pool, users.Config{\n")
+	builder.WriteString("      Credentials: identity.BrowserAndAPICredentials(services.Browser, services.Access),\n")
+	builder.WriteString("      Outbox:      cfg.Outbox,\n")
+	builder.WriteString("  })\n")
+	builder.WriteString("  if err != nil {\n")
+	builder.WriteString("      return err\n")
+	builder.WriteString("  }\n")
+	builder.WriteString("  services.Browser.SetAccounts(usersApp.Accounts())\n")
+	builder.WriteString("  services.Access.SetAccounts(usersApp.Accounts())\n")
+	builder.WriteString("  services.Browser.Routes(router)\n")
+	builder.WriteString("  usersApp.Routes(router)\n")
+	builder.WriteString("  usersApp.RegisterTools(mcpServer)\n")
+	builder.WriteString("\nSee docs/guides/adding-a-field.md for regenerating bindings after adding a field.\n")
+	return builder.String()
 }
 
 // OapiCodegenPackageModule returns the module path for the generator tool.
@@ -257,9 +437,7 @@ func renderStarter(modulePath string) (map[string][]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("framework init: read starter %s: %w", source, err)
 		}
-		if bytes.Contains(data, []byte("example.com/you/framework/internal/scaffold/starter/")) || bytes.Contains(data, oldPrefix) {
-			data = bytes.ReplaceAll(data, oldPrefix, newPrefix)
-		}
+		data = bytes.ReplaceAll(data, oldPrefix, newPrefix)
 		files[rel] = data
 	}
 	return files, nil

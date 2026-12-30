@@ -155,3 +155,97 @@ func TestInitRequiresModule(t *testing.T) {
 		t.Fatalf("Init without go.mod error = %v", err)
 	}
 }
+
+func TestPlanAddUsersAllocatesNextMigrationNumbersAndSkipsHostFiles(t *testing.T) {
+	root := t.TempDir()
+	migrationsDir := filepath.Join(root, "internal", "db", "migrations")
+	if err := os.MkdirAll(migrationsDir, 0o755); err != nil {
+		t.Fatalf("create migrations dir: %v", err)
+	}
+	existingMigration := "-- existing schema\nCREATE TABLE garden_notes (id serial PRIMARY KEY);\n"
+	if err := os.WriteFile(filepath.Join(migrationsDir, "00001_existing.sql"), []byte(existingMigration), 0o644); err != nil {
+		t.Fatalf("write existing migration: %v", err)
+	}
+	existingMigrationsGo := "package migrations\n\n// existing project runner\nvar Existing = true\n"
+	if err := os.WriteFile(filepath.Join(migrationsDir, "migrations.go"), []byte(existingMigrationsGo), 0o644); err != nil {
+		t.Fatalf("write existing migrations.go: %v", err)
+	}
+	rendered, err := renderStarter("example.com/existing")
+	if err != nil {
+		t.Fatalf("render starter: %v", err)
+	}
+	files, migrations, err := planAddUsers(root, rendered)
+	if err != nil {
+		t.Fatalf("plan add users: %v", err)
+	}
+	wantMigrations := []string{
+		"internal/db/migrations/00002_users.sql",
+		"internal/db/migrations/00003_sessions.sql",
+		"internal/db/migrations/00004_outbox.sql",
+		"internal/db/migrations/00005_progress.sql",
+	}
+	if len(migrations) != len(wantMigrations) {
+		t.Fatalf("migrations = %+v, want %d entries", migrations, len(wantMigrations))
+	}
+	for index, migration := range migrations {
+		if migration.Target != wantMigrations[index] {
+			t.Errorf("migration %d target = %q, want %q", index, migration.Target, wantMigrations[index])
+		}
+		data, ok := files[migration.Target]
+		if !ok {
+			t.Errorf("planned files missing %s", migration.Target)
+			continue
+		}
+		if !bytes.Equal(data, rendered[migration.Source]) {
+			t.Errorf("migration %s content changed", migration.Target)
+		}
+	}
+	if _, ok := files["internal/db/migrations/migrations.go"]; ok {
+		t.Error("existing migrations.go must be left untouched")
+	}
+	if _, ok := files["internal/db/migrations/00001_existing.sql"]; ok {
+		t.Error("existing migration must not be targeted")
+	}
+	if _, ok := files["internal/users/app.go"]; !ok {
+		t.Error("planned files missing users app")
+	}
+	if _, ok := files["internal/progress/app.go"]; !ok {
+		t.Error("planned files missing progress example")
+	}
+	app := string(files["internal/users/app.go"])
+	if !strings.Contains(app, `"example.com/existing/internal/users/internal/domain"`) {
+		t.Errorf("add users app imports were not rewritten:\n%s", app)
+	}
+	if !strings.Contains(app, `"example.com/you/framework/identity"`) {
+		t.Errorf("add users app lost framework import:\n%s", app)
+	}
+	for _, excluded := range []string{
+		"cmd/server/main.go",
+		"cmd/progress/main.go",
+		"internal/config/config.go",
+		"compose.yaml",
+		".env.example",
+	} {
+		if _, ok := files[excluded]; ok {
+			t.Errorf("add users must leave host/deployment file %s untouched", excluded)
+		}
+	}
+}
+
+func TestPlanAddUsersUsesFirstNumbersWhenProjectHasNoMigrations(t *testing.T) {
+	root := t.TempDir()
+	rendered, err := renderStarter("example.com/fresh")
+	if err != nil {
+		t.Fatalf("render starter: %v", err)
+	}
+	files, migrations, err := planAddUsers(root, rendered)
+	if err != nil {
+		t.Fatalf("plan add users: %v", err)
+	}
+	if len(migrations) != 4 || migrations[0].Target != "internal/db/migrations/00001_users.sql" {
+		t.Fatalf("migrations = %+v, want starting at 00001_users.sql", migrations)
+	}
+	if _, ok := files["internal/db/migrations/migrations.go"]; !ok {
+		t.Error("fresh project should receive migrations.go")
+	}
+}

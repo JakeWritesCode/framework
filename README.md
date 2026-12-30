@@ -19,7 +19,9 @@ go tool framework init --with users
 
 `init` checks for conflicts before writing, rewrites project imports while
 keeping `example.com/you/framework` imports, pins the OpenAPI generator and
-runs `go mod tidy`. `make test-starter` builds an unpublished candidate into a
+runs `go mod tidy`. In an existing module, `go tool framework add users`
+installs the app with the next available migration numbers, leaves
+hand-written host files untouched and prints the host wiring to apply. `make test-starter` builds an unpublished candidate into a
 temporary local module proxy and verifies generation, migration, HTTP/MCP
 tests and OpenAPI regeneration outside this repository.
 
@@ -86,5 +88,6 @@ end-to-end progress delivery.
 ## Documentation
 
 - [Authentication](docs/auth.md)
+- [Add a field to a generated app](docs/guides/adding-a-field.md)
 - [Deploy Logto on Coolify](docs/auth/logto.md)
 - [Architecture decisions](docs/decisions/README.md)

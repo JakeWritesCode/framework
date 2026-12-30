@@ -43,8 +43,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		_, err := fmt.Fprintln(stdout, "initialized users starter")
 		return err
+	case "add":
+		if len(args) != 2 || args[1] != "users" {
+			return errors.New("usage: framework add users")
+		}
+		result, err := scaffold.AddUsers(ctx, ".")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprint(stdout, result.Wiring)
+		return err
 	case "help", "-h", "--help":
-		_, err := fmt.Fprintln(stdout, "usage: framework init --with users")
+		_, err := fmt.Fprintln(stdout, "usage: framework init --with users | framework add users")
 		return err
 	default:
 		return fmt.Errorf("unknown command %q; %w", args[0], usageError())
@@ -52,5 +62,5 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 }
 
 func usageError() error {
-	return errors.New("usage: framework init --with users")
+	return errors.New("usage: framework init --with users | framework add users")
 }

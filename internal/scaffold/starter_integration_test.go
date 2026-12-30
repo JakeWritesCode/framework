@@ -14,9 +14,12 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"example.com/you/framework/postgres"
 )
 
 func TestGeneratedProjectFromLocalProxy(t *testing.T) {
@@ -38,7 +41,7 @@ func TestGeneratedProjectFromLocalProxy(t *testing.T) {
 		t.Fatalf("resolve repository root: %v", err)
 	}
 	proxyDir := t.TempDir()
-	const candidateVersion = "v0.1.0"
+	candidateVersion := "v0.1.0-test." + randomSuffix(t)
 	writeCandidateProxy(t, repoRoot, proxyDir, candidateVersion)
 
 	modCacheOut, err := exec.CommandContext(ctx, "go", "env", "GOMODCACHE").CombinedOutput()
@@ -374,4 +377,358 @@ func randomSuffix(t *testing.T) string {
 		t.Fatalf("random suffix: %v", err)
 	}
 	return hex.EncodeToString(raw[:])
+}
+
+func TestAddUsersToExistingModulePreservesDataAndConflicts(t *testing.T) {
+	if os.Getenv("FRAMEWORK_TEST_STARTER") != "1" {
+		t.Skip("FRAMEWORK_TEST_STARTER is not set; run make test-starter")
+	}
+	adminDSN := os.Getenv("FRAMEWORK_TEST_DATABASE_URL")
+	if adminDSN == "" {
+		if os.Getenv("FRAMEWORK_REQUIRE_POSTGRES") == "1" {
+			t.Fatal("FRAMEWORK_TEST_DATABASE_URL is required when FRAMEWORK_REQUIRE_POSTGRES=1")
+		}
+		t.Skip("FRAMEWORK_TEST_DATABASE_URL is not set; run make test-starter")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repository root: %v", err)
+	}
+	proxyDir := t.TempDir()
+	candidateVersion := "v0.1.0-test." + randomSuffix(t)
+	writeCandidateProxy(t, repoRoot, proxyDir, candidateVersion)
+	proxyChain, err := localProxyChain(proxyDir)
+	if err != nil {
+		t.Fatalf("build local proxy chain: %v", err)
+	}
+	baseEnv := starterTestEnv(proxyChain, nil)
+
+	projectDir, err := os.MkdirTemp("", "framework-existing-project-")
+	if err != nil {
+		t.Fatalf("create existing project directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(projectDir) })
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "mod", "init", "example.com/existing")
+
+	existingSQL := "-- +goose Up\nCREATE TABLE garden_notes (\n    id serial PRIMARY KEY,\n    body text NOT NULL\n);\n\n-- +goose Down\nDROP TABLE garden_notes;\n"
+	migrationsDir := filepath.Join(projectDir, "internal", "db", "migrations")
+	if err := os.MkdirAll(migrationsDir, 0o755); err != nil {
+		t.Fatalf("create existing migrations dir: %v", err)
+	}
+	existingMigrationPath := filepath.Join(migrationsDir, "00001_existing.sql")
+	if err := os.WriteFile(existingMigrationPath, []byte(existingSQL), 0o644); err != nil {
+		t.Fatalf("write existing migration: %v", err)
+	}
+	hostSentinel := "package main\n\n// hand-written host marker\nfunc main() {}\n"
+	configSentinel := "package config\n\n// hand-written config marker\n"
+	composeSentinel := "# existing deployment marker\nservices: {}\n"
+	for relative, content := range map[string]string{
+		"cmd/server/main.go":        hostSentinel,
+		"internal/config/config.go": configSentinel,
+		"compose.yaml":              composeSentinel,
+	} {
+		target := filepath.Join(projectDir, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatalf("create sentinel dir for %s: %v", relative, err)
+		}
+		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+			t.Fatalf("write sentinel %s: %v", relative, err)
+		}
+	}
+
+	databaseName := "addusers_" + randomSuffix(t)
+	adminConn, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatalf("connect admin database: %v", err)
+	}
+	t.Cleanup(func() { _ = adminConn.Close(context.Background()) })
+	if _, err := adminConn.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{databaseName}.Sanitize()); err != nil {
+		t.Fatalf("create existing project database: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminConn.Exec(context.Background(),
+			"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+			databaseName)
+		_, _ = adminConn.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{databaseName}.Sanitize())
+	})
+	parsedDSN, err := url.Parse(adminDSN)
+	if err != nil {
+		t.Fatalf("parse test database URL: %v", err)
+	}
+	testURL := *parsedDSN
+	testURL.Path = "/" + databaseName
+
+	pool, err := postgres.Open(ctx, postgres.Config{URL: testURL.String()})
+	if err != nil {
+		t.Fatalf("open existing project database: %v", err)
+	}
+	defer pool.Close()
+	existingFS := fstest.MapFS{
+		"00001_existing.sql": &fstest.MapFile{Data: []byte(existingSQL)},
+	}
+	if err := postgres.Migrate(ctx, pool, existingFS); err != nil {
+		t.Fatalf("apply existing migration: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO garden_notes (body) VALUES ('keep existing data')"); err != nil {
+		t.Fatalf("seed existing data: %v", err)
+	}
+
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "get", "-tool", FrameworkModule+"/cmd/framework@"+candidateVersion)
+	addOutput := runTestCommandOutput(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "add", "users")
+	for _, want := range []string{
+		`"example.com/existing/internal/users"`,
+		`"example.com/existing/internal/db/migrations"`,
+		`"example.com/you/framework/identity"`,
+		"users.New(pool, users.Config{",
+		"services.Browser.SetAccounts(usersApp.Accounts())",
+		"services.Access.SetAccounts(usersApp.Accounts())",
+		"usersApp.Routes(router)",
+		"usersApp.RegisterTools(mcpServer)",
+		"migrations.Up(ctx, pool)",
+		"migrations.Ready(ctx, pool)",
+		"internal/db/migrations/00002_users.sql",
+	} {
+		if !strings.Contains(addOutput, want) {
+			t.Errorf("add users output missing %q:\n%s", want, addOutput)
+		}
+	}
+
+	for relative, want := range map[string]string{
+		"internal/users/app.go":                "",
+		"internal/progress/app.go":             "",
+		"internal/db/migrations/migrations.go": "",
+	} {
+		path := filepath.Join(projectDir, filepath.FromSlash(relative))
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read added file %s: %v", relative, err)
+		}
+		if bytes.Contains(data, []byte(StarterImportPrefix)) {
+			t.Errorf("added file %s still contains starter import prefix", relative)
+		}
+		if want != "" && string(data) != want {
+			t.Errorf("added file %s content mismatch", relative)
+		}
+	}
+	for _, migrationName := range []string{"00002_users.sql", "00003_sessions.sql", "00004_outbox.sql", "00005_progress.sql"} {
+		path := filepath.Join(migrationsDir, migrationName)
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("allocated migration %s missing: %v", migrationName, err)
+		}
+	}
+	for relative, want := range map[string]string{
+		"internal/db/migrations/00001_existing.sql": existingSQL,
+		"cmd/server/main.go":                        hostSentinel,
+		"internal/config/config.go":                 configSentinel,
+		"compose.yaml":                              composeSentinel,
+	} {
+		data, err := os.ReadFile(filepath.Join(projectDir, filepath.FromSlash(relative)))
+		if err != nil {
+			t.Fatalf("read preserved file %s: %v", relative, err)
+		}
+		if string(data) != want {
+			t.Errorf("existing file %s was modified", relative)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, "cmd", "progress", "main.go")); !os.IsNotExist(err) {
+		t.Errorf("add users should not add cmd/progress host files: %v", err)
+	}
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "build", "./...")
+
+	applyMigrateMain := `package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"example.com/existing/internal/db/migrations"
+	"example.com/you/framework/postgres"
+)
+
+func main() {
+	ctx := context.Background()
+	pool, err := postgres.Open(ctx, postgres.Config{URL: os.Getenv("DATABASE_URL")})
+	if err != nil {
+		panic(err)
+	}
+	defer pool.Close()
+	if err := migrations.Up(ctx, pool); err != nil {
+		panic(err)
+	}
+	if err := migrations.Ready(ctx, pool); err != nil {
+		panic(err)
+	}
+	fmt.Println("migrations wired")
+}
+`
+	applyPath := filepath.Join(projectDir, "cmd", "applymigrate", "main.go")
+	if err := os.MkdirAll(filepath.Dir(applyPath), 0o755); err != nil {
+		t.Fatalf("create migration wiring directory: %v", err)
+	}
+	if err := os.WriteFile(applyPath, []byte(applyMigrateMain), 0o644); err != nil {
+		t.Fatalf("write migration wiring command: %v", err)
+	}
+	runTestCommand(t, ctx, projectDir, starterTestEnv(proxyChain, map[string]string{
+		"DATABASE_URL": testURL.String(),
+	}), "go", "run", "./cmd/applymigrate")
+	var existingBody string
+	if err := pool.QueryRow(ctx, "SELECT body FROM garden_notes LIMIT 1").Scan(&existingBody); err != nil {
+		t.Fatalf("read existing data after migration: %v", err)
+	}
+	if existingBody != "keep existing data" {
+		t.Fatalf("existing data = %q, want preserved row", existingBody)
+	}
+	var version int64
+	if err := pool.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
+		t.Fatalf("read schema version: %v", err)
+	}
+	if version != 5 {
+		t.Fatalf("schema version after add users migration = %d, want 5", version)
+	}
+	assertMigratedSchema(t, ctx, testURL.String())
+
+	testEnv := starterTestEnv(proxyChain, map[string]string{
+		"FRAMEWORK_REQUIRE_POSTGRES":  "1",
+		"FRAMEWORK_TEST_DATABASE_URL": adminDSN,
+		"FRAMEWORK_REQUIRE_RABBIT":    "",
+		"FRAMEWORK_TEST_RABBIT_URL":   "",
+	})
+	runTestCommand(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "./...")
+
+	appPath := filepath.Join(projectDir, "internal", "users", "app.go")
+	appData, err := os.ReadFile(appPath)
+	if err != nil {
+		t.Fatalf("read users app for edit: %v", err)
+	}
+	projectEdit := append(appData, []byte("\n// project-specific edit preserved\n")...)
+	if err := os.WriteFile(appPath, projectEdit, 0o644); err != nil {
+		t.Fatalf("apply project-specific edit: %v", err)
+	}
+	before := snapshotProjectFiles(t, projectDir)
+
+	initOutput, err := runTestCommandOutputErr(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "init", "--with", "users")
+	if err == nil {
+		t.Fatalf("init succeeded after project files exist:\n%s", initOutput)
+	}
+	if !strings.Contains(initOutput, "refusing to overwrite") {
+		t.Fatalf("init conflict output did not explain conflict:\n%s", initOutput)
+	}
+	assertProjectSnapshotEqual(t, before, snapshotProjectFiles(t, projectDir), "init conflict")
+
+	addAgainOutput, err := runTestCommandOutputErr(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "add", "users")
+	if err == nil {
+		t.Fatalf("add users succeeded after project files exist:\n%s", addAgainOutput)
+	}
+	if !strings.Contains(addAgainOutput, "refusing to overwrite") {
+		t.Fatalf("add conflict output did not explain conflict:\n%s", addAgainOutput)
+	}
+	assertProjectSnapshotEqual(t, before, snapshotProjectFiles(t, projectDir), "add conflict")
+
+	runTestCommand(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "./...")
+	editedData, err := os.ReadFile(appPath)
+	if err != nil {
+		t.Fatalf("read edited users app: %v", err)
+	}
+	if !bytes.Contains(editedData, []byte("project-specific edit preserved")) {
+		t.Fatal("project-specific edit was lost")
+	}
+	if err := pool.QueryRow(ctx, "SELECT body FROM garden_notes LIMIT 1").Scan(&existingBody); err != nil {
+		t.Fatalf("read existing data at end: %v", err)
+	}
+	if existingBody != "keep existing data" {
+		t.Fatalf("existing data at end = %q, want preserved row", existingBody)
+	}
+}
+
+func localProxyChain(proxyDir string) (string, error) {
+	out, err := exec.Command("go", "env", "GOMODCACHE").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("go env GOMODCACHE: %w: %s", err, out)
+	}
+	cacheProxy := filepath.Join(strings.TrimSpace(string(out)), "cache", "download")
+	if _, err := os.Stat(cacheProxy); err != nil {
+		return "", fmt.Errorf("module cache proxy %s unavailable: %w", cacheProxy, err)
+	}
+	return "file://" + filepath.ToSlash(proxyDir) + ",file://" + filepath.ToSlash(cacheProxy) + ",off", nil
+}
+
+func starterTestEnv(proxyChain string, extra map[string]string) []string {
+	overrides := map[string]string{
+		"GOWORK":    "off",
+		"GOPROXY":   proxyChain,
+		"GOSUMDB":   "off",
+		"GOFLAGS":   "",
+		"GONOSUMDB": "*",
+	}
+	for key, value := range extra {
+		overrides[key] = value
+	}
+	return commandEnv(overrides)
+}
+
+func runTestCommandOutput(t *testing.T, ctx context.Context, dir string, env []string, name string, args ...string) string {
+	t.Helper()
+	out, err := runTestCommandOutputErr(t, ctx, dir, env, name, args...)
+	if err != nil {
+		t.Fatalf("%s %s failed: %v\n%s", name, strings.Join(args, " "), err, out)
+	}
+	return out
+}
+
+func runTestCommandOutputErr(t *testing.T, ctx context.Context, dir string, env []string, name string, args ...string) (string, error) {
+	t.Helper()
+	command := exec.CommandContext(ctx, name, args...)
+	command.Dir = dir
+	command.Env = env
+	out, err := command.CombinedOutput()
+	return string(out), err
+}
+
+func snapshotProjectFiles(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	snapshot := make(map[string][]byte)
+	if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		snapshot[filepath.ToSlash(relative)] = data
+		return nil
+	}); err != nil {
+		t.Fatalf("snapshot project: %v", err)
+	}
+	return snapshot
+}
+
+func assertProjectSnapshotEqual(t *testing.T, before, after map[string][]byte, context string) {
+	t.Helper()
+	for name, beforeData := range before {
+		afterData, ok := after[name]
+		if !ok {
+			t.Errorf("%s: file %s disappeared", context, name)
+			continue
+		}
+		if !bytes.Equal(beforeData, afterData) {
+			t.Errorf("%s: file %s changed", context, name)
+		}
+	}
+	for name := range after {
+		if _, ok := before[name]; !ok {
+			t.Errorf("%s: new file %s appeared", context, name)
+		}
+	}
 }
