@@ -63,7 +63,7 @@ func (h *HTTP) Routes(router chi.Router) {
 		RequestErrorHandlerFunc:  h.writeBadRequest,
 		ResponseErrorHandlerFunc: h.writeError,
 	})
-	scoped := router.With(trackResponse, h.recoverPanic, h.validator)
+	scoped := router.With(trackResponse, h.validator)
 	api.HandlerWithOptions(strict, api.ChiServerOptions{
 		BaseRouter:       scoped,
 		ErrorHandlerFunc: h.writeBadRequest,
@@ -100,9 +100,7 @@ func (h *HTTP) methodNotAllowed(router chi.Router) http.HandlerFunc {
 		h.writeProblem(
 			w,
 			r,
-			problem.New(http.StatusMethodNotAllowed, "The request method is not allowed."),
-			nil,
-		)
+			problem.New(http.StatusMethodNotAllowed, "The request method is not allowed."))
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -100,7 +99,6 @@ func safeToolError(err error) error {
 	case errors.Is(err, domain.ErrProfileNotFound):
 		return errors.New("profile not found")
 	default:
-		slog.Error("mcp tool failed", "tool", "get_my_profile", "error", err)
 		return errors.New("an unexpected error occurred")
 	}
 }

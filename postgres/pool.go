@@ -13,6 +13,7 @@ import (
 // Config describes a PostgreSQL pool owned by the host process.
 type Config struct {
 	URL        string
+	Name       string
 	MaxConns   int32
 	SearchPath string
 }
