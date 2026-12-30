@@ -1,0 +1,70 @@
+# Optional standalone Coolify resource for a new identity store.
+# Projects using an existing issuer only need their own clients and audiences.
+services:
+  logto-postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: logto
+      POSTGRES_DB: logto
+      POSTGRES_PASSWORD: ${LOGTO_DB_PASSWORD:?}
+    volumes:
+      - logto_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "logto", "-d", "logto"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  logto-migrate:
+    image: svhd/logto:1.47.0
+    restart: "no"
+    depends_on:
+      logto-postgres:
+        condition: service_healthy
+    environment:
+      DB_URL: postgres://logto:${LOGTO_DB_PASSWORD:?}@logto-postgres:5432/logto
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        npm run cli db seed -- --swe
+        npm run alteration deploy latest
+
+  logto:
+    image: svhd/logto:1.47.0
+    restart: unless-stopped
+    depends_on:
+      logto-postgres:
+        condition: service_healthy
+      logto-migrate:
+        condition: service_completed_successfully
+    environment:
+      DB_URL: postgres://logto:${LOGTO_DB_PASSWORD:?}@logto-postgres:5432/logto
+      ENDPOINT: ${LOGTO_ENDPOINT:?}
+      ADMIN_ENDPOINT: http://localhost:3002
+      TRUST_PROXY_HEADER: "1"
+    expose:
+      - "3001"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - |
+          const endpoint = new URL(process.env.ENDPOINT);
+          fetch('http://127.0.0.1:3001/oidc/.well-known/openid-configuration', {
+            headers: {'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': endpoint.host},
+            redirect: 'error'
+          }).then(r => {
+            if (!r.ok) process.exit(1);
+            return r.json();
+          }).then(doc => {
+            if (doc.issuer !== endpoint.origin + '/oidc') process.exit(1);
+          }).catch(() => process.exit(1));
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+volumes:
+  logto_pgdata:

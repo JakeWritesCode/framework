@@ -3,7 +3,7 @@ export GOTOOLCHAIN := go1.26.12
 TEST_COMPOSE := docker compose -f compose.test.yaml -p framework-test
 GENERATED_API := internal/scaffold/starter/internal/users/internal/ingress/api/api.gen.go
 
-.PHONY: check check-generated generate test-postgres test-rabbit test-starter
+.PHONY: check check-generated generate test-postgres test-rabbit test-starter test-compose
 
 check:
 	go build ./...
@@ -69,3 +69,7 @@ test-starter:
 	FRAMEWORK_TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$$port/postgres?sslmode=disable" \
 	FRAMEWORK_TEST_RABBIT_URL="amqp://framework:framework@127.0.0.1:$$rabbit_port/" \
 	go test -race -count=1 ./internal/scaffold
+
+test-compose:
+	@set -eu; \
+	GOWORK=off FRAMEWORK_TEST_COMPOSE=1 go test -race -count=1 ./internal/scaffold -run TestGeneratedComposeStack

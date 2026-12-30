@@ -54,6 +54,16 @@ type Provider struct {
 
 // New starts a test OIDC provider. Register users with AddUser.
 func New(clientID, clientSecret string) *Provider {
+	return newProvider("127.0.0.1:0", clientID, clientSecret)
+}
+
+// NewPublic starts a test OIDC provider listening on all interfaces for
+// container tests. Call SetPublicBaseURL with the URL containers can reach.
+func NewPublic(clientID, clientSecret string) *Provider {
+	return newProvider("0.0.0.0:0", clientID, clientSecret)
+}
+
+func newProvider(address, clientID, clientSecret string) *Provider {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		panic(err)
@@ -68,7 +78,7 @@ func New(clientID, clientSecret string) *Provider {
 	mux.HandleFunc("/authorize", p.authorize)
 	mux.HandleFunc("/token", p.token)
 	mux.HandleFunc("/logout", p.logout)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		panic(err)
 	}
@@ -79,6 +89,22 @@ func New(clientID, clientSecret string) *Provider {
 	p.Server.Listener = listener
 	p.Server.Start()
 	return p
+}
+
+// SetPublicBaseURL rewrites discovery and JWKS URLs to the base URL that
+// external containers use to reach this provider.
+func (p *Provider) SetPublicBaseURL(baseURL string) {
+	baseURL = strings.TrimRight(baseURL, "/")
+	p.Server.URL = baseURL
+	p.Issuer = baseURL + "/oidc"
+}
+
+// Port returns the provider's listening TCP port.
+func (p *Provider) Port() int {
+	if addr, ok := p.Server.Listener.Addr().(*net.TCPAddr); ok {
+		return addr.Port
+	}
+	return 0
 }
 
 func (p *Provider) Close() { p.Server.Close() }

@@ -35,7 +35,6 @@ operations until defined.
 Run these commands from the generated project module root.
 
 ```sh
-docker compose up -d --wait postgres
 cp .env.example .env
 ```
 
@@ -55,7 +54,21 @@ Keep the local example explicit: `AUTH_COOKIE_SECURE=false` is accepted only
 when the callback is plain HTTP on a loopback host. Use HTTPS and
 `AUTH_COOKIE_SECURE=true` anywhere else.
 
+Run the whole stack from the shipped multi-stage `Dockerfile` and
+`compose.yaml`:
+
 ```sh
+docker compose up -d --build --wait
+```
+
+One immutable image runs `migrate`, `api` and `worker`. The one-off migration
+job must succeed before both long-running services start; Postgres data stays
+in a named volume. Only the API publishes a loopback HTTP port; the worker,
+admin metrics (`:9090` and `:9091`) and database ports stay private. For Go
+development instead, run against the bundled Postgres:
+
+```sh
+docker compose up -d --wait postgres
 set -a; . ./.env; set +a
 go run ./cmd/server migrate
 # In two terminals with the same .env loaded:
@@ -89,11 +102,18 @@ Stop either process with SIGTERM or Ctrl-C so in-flight work drains;
 ### Optional RabbitMQ delivery
 
 Start the optional broker profile and enable the Rabbit settings in `.env`
-(`RABBIT_URL` uses the `framework/framework` credentials created by compose):
+(`RABBIT_URL` uses `127.0.0.1` for host Go runs; Compose containers use
+`COMPOSE_RABBIT_URL=amqp://framework:framework@rabbitmq:5672/`):
+
+```sh
+docker compose --profile rabbit up -d --wait
+```
+
+For host Go runs against only the broker:
 
 ```sh
 docker compose --profile rabbit up -d --wait postgres rabbitmq
-# With .env loaded and the Rabbit settings uncommented:
+# With .env loaded and the host RABBIT_URL uncommented:
 go run ./cmd/server worker
 # In another shell with the same .env loaded:
 go run ./cmd/server serve
@@ -126,7 +146,9 @@ suite without Docker. `make test-postgres` runs the full suite against a
 disposable Postgres database. Authentication flows are verified against the
 local test issuer in `make test-postgres`. `make test-rabbit` adds a
 disposable RabbitMQ service for confirms, returns, retries, dead-lettering and
-end-to-end progress delivery.
+end-to-end progress delivery. `make test-compose` builds a generated project
+with vendored dependencies and exercises its Compose stack end to end against
+a disposable local issuer and database.
 
 ## Documentation
 

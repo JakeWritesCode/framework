@@ -249,6 +249,10 @@ func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
 		"internal/db/migrations/00006_river.sql",
 		"internal/db/migrations/00007_user_exports.sql",
 		"compose.yaml",
+		"Dockerfile",
+		".dockerignore",
+		"deploy/logto/compose.yaml",
+		"deploy/logto/README.md",
 		".env.example",
 		".gitignore",
 	} {

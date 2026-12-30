@@ -18,7 +18,7 @@ HTTP and MCP.
    `go generate ./...` regenerates all bindings, and `git diff` should show
    only the expected generated changes.
 3. **Add the next numbered migration.** Create the next Goose file in
-   `internal/db/migrations/`, for example `00006_profile_field.sql`, with
+   `internal/db/migrations/`, for example `00008_profile_field.sql`, with
    `-- +goose Up` and `-- +goose Down` sections. Keep existing migration files
    and their versions unchanged. If the project's migration package checks a
    required schema version or readiness tables, update that check as well.

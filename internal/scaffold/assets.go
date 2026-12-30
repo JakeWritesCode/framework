@@ -6,6 +6,8 @@ import "embed"
 // list in sync with starterManifest; tests verify that no other file is packaged.
 //
 //go:embed all:starter/.env.example
+//go:embed starter/.dockerignore
+//go:embed starter/Dockerfile
 //go:embed starter/cmd/server/host.go
 //go:embed starter/cmd/server/host_setup.go
 //go:embed starter/cmd/server/host_test.go
@@ -15,6 +17,8 @@ import "embed"
 //go:embed starter/cmd/server/worker.go
 //go:embed starter/cmd/server/worker_test.go
 //go:embed starter/compose.yaml
+//go:embed starter/deploy/logto/README.md
+//go:embed starter/deploy/logto/compose.yaml
 //go:embed starter/internal/config/config.go
 //go:embed starter/internal/config/config_test.go
 //go:embed starter/internal/db/migrations/00001_users.sql
@@ -55,6 +59,8 @@ var starterFS embed.FS
 // and developer files are intentionally absent.
 var starterManifest = []string{
 	"starter/.env.example",
+	"starter/.dockerignore",
+	"starter/Dockerfile",
 	"starter/cmd/server/host.go",
 	"starter/cmd/server/host_setup.go",
 	"starter/cmd/server/host_test.go",
@@ -64,6 +70,8 @@ var starterManifest = []string{
 	"starter/cmd/server/worker.go",
 	"starter/cmd/server/worker_test.go",
 	"starter/compose.yaml",
+	"starter/deploy/logto/README.md",
+	"starter/deploy/logto/compose.yaml",
 	"starter/internal/config/config.go",
 	"starter/internal/config/config_test.go",
 	"starter/internal/db/migrations/00001_users.sql",
