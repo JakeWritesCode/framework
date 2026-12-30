@@ -17,7 +17,7 @@ import (
 var Files embed.FS
 
 // RequiredVersion is the latest schema version serving requires.
-const RequiredVersion int64 = 5
+const RequiredVersion int64 = 6
 
 // Up applies all pending migrations.
 func Up(ctx context.Context, pool *pgxpool.Pool) error {
@@ -37,7 +37,9 @@ func Ready(ctx context.Context, pool *pgxpool.Pool) error {
 		    AND to_regclass('identity_bindings') IS NOT NULL
 		    AND to_regclass('sessions') IS NOT NULL
 		    AND to_regclass('outbox_events') IS NOT NULL
-		    AND to_regclass('progress') IS NOT NULL`,
+		    AND to_regclass('progress') IS NOT NULL
+		    AND to_regclass('river_job') IS NOT NULL
+		    AND to_regclass('river_queue') IS NOT NULL`,
 	).Scan(&tablesReady); err != nil {
 		return err
 	}

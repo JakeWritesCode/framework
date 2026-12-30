@@ -22,6 +22,8 @@ var starterUsersRequiredTables = []string{
 	"sessions",
 	"outbox_events",
 	"progress",
+	"river_job",
+	"river_queue",
 }
 
 type existingMigrations struct {

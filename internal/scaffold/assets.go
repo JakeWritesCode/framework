@@ -10,6 +10,7 @@ import "embed"
 //go:embed starter/cmd/server/host_setup.go
 //go:embed starter/cmd/server/host_test.go
 //go:embed starter/cmd/server/main.go
+//go:embed starter/cmd/server/jobs_test.go
 //go:embed starter/cmd/server/main_test.go
 //go:embed starter/cmd/server/worker.go
 //go:embed starter/cmd/server/worker_test.go
@@ -21,6 +22,7 @@ import "embed"
 //go:embed starter/internal/db/migrations/00003_outbox.sql
 //go:embed starter/internal/db/migrations/00004_progress.sql
 //go:embed starter/internal/db/migrations/00005_outbox_transport_retries.sql
+//go:embed starter/internal/db/migrations/00006_river.sql
 //go:embed starter/internal/db/migrations/migrations.go
 //go:embed starter/internal/progress/app.go
 //go:embed starter/internal/progress/delivery_test.go
@@ -53,6 +55,7 @@ var starterManifest = []string{
 	"starter/cmd/server/host_setup.go",
 	"starter/cmd/server/host_test.go",
 	"starter/cmd/server/main.go",
+	"starter/cmd/server/jobs_test.go",
 	"starter/cmd/server/main_test.go",
 	"starter/cmd/server/worker.go",
 	"starter/cmd/server/worker_test.go",
@@ -64,6 +67,7 @@ var starterManifest = []string{
 	"starter/internal/db/migrations/00003_outbox.sql",
 	"starter/internal/db/migrations/00004_progress.sql",
 	"starter/internal/db/migrations/00005_outbox_transport_retries.sql",
+	"starter/internal/db/migrations/00006_river.sql",
 	"starter/internal/db/migrations/migrations.go",
 	"starter/internal/progress/app.go",
 	"starter/internal/progress/delivery_test.go",

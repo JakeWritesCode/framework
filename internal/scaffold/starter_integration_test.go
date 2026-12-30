@@ -245,6 +245,7 @@ func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
 		"internal/users/users_test.go",
 		"internal/db/migrations/00001_users.sql",
 		"internal/db/migrations/00004_progress.sql",
+		"internal/db/migrations/00006_river.sql",
 		"compose.yaml",
 		".env.example",
 		".gitignore",
@@ -266,10 +267,10 @@ func assertMigratedSchema(t *testing.T, ctx context.Context, dsn string) {
 	if err := conn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
 		t.Fatalf("read goose version: %v", err)
 	}
-	if version < 4 {
-		t.Fatalf("goose version = %d, want at least 4", version)
+	if version < 6 {
+		t.Fatalf("goose version = %d, want at least 6", version)
 	}
-	for _, table := range []string{"profiles", "identity_bindings", "sessions", "outbox_events", "progress"} {
+	for _, table := range []string{"profiles", "identity_bindings", "sessions", "outbox_events", "progress", "river_job", "river_queue"} {
 		var exists bool
 		if err := conn.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", table).Scan(&exists); err != nil {
 			t.Fatalf("check table %s: %v", table, err)
@@ -287,7 +288,7 @@ func writeCandidateProxy(t *testing.T, repoRoot, proxyDir, version string) {
 		t.Fatalf("create proxy module directory: %v", err)
 	}
 	files := []string{"go.mod", "go.sum"}
-	for _, dir := range []string{"apptest", "cmd", "identity", "internal", "outbox", "postgres", "problem", "rabbit", "telemetry"} {
+	for _, dir := range []string{"apptest", "cmd", "identity", "internal", "jobs", "outbox", "postgres", "problem", "rabbit", "telemetry"} {
 		base := filepath.Join(repoRoot, dir)
 		if err := filepath.WalkDir(base, func(path string, entry os.DirEntry, err error) error {
 			if err != nil {
@@ -537,7 +538,7 @@ func TestAddUsersToExistingModulePreservesDataAndConflicts(t *testing.T) {
 			t.Errorf("added file %s content mismatch", relative)
 		}
 	}
-	for _, migrationName := range []string{"00002_users.sql", "00003_sessions.sql", "00004_outbox.sql", "00005_progress.sql", "00006_outbox_transport_retries.sql"} {
+	for _, migrationName := range []string{"00002_users.sql", "00003_sessions.sql", "00004_outbox.sql", "00005_progress.sql", "00006_outbox_transport_retries.sql", "00007_river.sql"} {
 		path := filepath.Join(migrationsDir, migrationName)
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("allocated migration %s missing: %v", migrationName, err)
@@ -610,8 +611,8 @@ func main() {
 	if err := pool.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version after add users migration = %d, want 6", version)
+	if version != 7 {
+		t.Fatalf("schema version after add users migration = %d, want 7", version)
 	}
 	assertMigratedSchema(t, ctx, testURL.String())
 
@@ -794,7 +795,7 @@ func runStartAppScenario(
 		`return nil, fmt.Errorf("create invoices app: %w", err)`,
 		"invoicesApp.Routes(router)",
 		"invoicesApp.RegisterTools(mcpServer)",
-		"internal/db/migrations/00006_invoices.sql",
+		"internal/db/migrations/00007_invoices.sql",
 	} {
 		if !strings.Contains(startOutput, want) {
 			t.Errorf("startapp output missing %q:\n%s", want, startOutput)
@@ -812,7 +813,7 @@ func runStartAppScenario(
 		"internal/invoices/openapi.yaml",
 		"internal/invoices/events/events.go",
 		"internal/invoices/invoices_test.go",
-		"internal/db/migrations/00006_invoices.sql",
+		"internal/db/migrations/00007_invoices.sql",
 	} {
 		if _, err := os.Stat(filepath.Join(projectDir, filepath.FromSlash(required))); err != nil {
 			t.Errorf("startapp did not create %s: %v", required, err)
@@ -849,7 +850,7 @@ func runStartAppScenario(
 		t.Fatal("regenerating blank app OpenAPI bindings changed api.gen.go")
 	}
 
-	migrationPath := filepath.Join(projectDir, "internal", "db", "migrations", "00006_invoices.sql")
+	migrationPath := filepath.Join(projectDir, "internal", "db", "migrations", "00007_invoices.sql")
 	filledMigration := `-- +goose Up
 CREATE TABLE invoices (
     id text PRIMARY KEY,
@@ -1187,8 +1188,8 @@ func TestInvoiceHTTPAndMCPReturnSameRow(t *testing.T) {
 	if err := migrationConn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&schemaVersion); err != nil {
 		t.Fatalf("read schema version after startapp migration: %v", err)
 	}
-	if schemaVersion != 6 {
-		t.Fatalf("schema version after invoices migration = %d, want 6", schemaVersion)
+	if schemaVersion != 7 {
+		t.Fatalf("schema version after invoices migration = %d, want 7", schemaVersion)
 	}
 
 	runTestCommand(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "./...")
@@ -1357,7 +1358,7 @@ func TestMigrationReadinessAndMigrationPackageContract(t *testing.T) {
 		t.Fatalf("orders readiness after migrate = %q", output)
 	}
 
-	// Adding users after an existing version 6 derives version 11 and all
+	// Adding users after an existing version 6 derives version 12 and all
 	// users table requirements.
 	existingDir, err := os.MkdirTemp("", "framework-existing6-")
 	if err != nil {
@@ -1387,7 +1388,7 @@ DROP TABLE legacy_notes;
 		t.Fatalf("read existing6 migration helper: %v", err)
 	}
 	for _, want := range []string{
-		"const RequiredVersion int64 = 11",
+		"const RequiredVersion int64 = 12",
 		"to_regclass('profiles') IS NOT NULL",
 		"to_regclass('identity_bindings') IS NOT NULL",
 		"to_regclass('sessions') IS NOT NULL",
@@ -1400,7 +1401,7 @@ DROP TABLE legacy_notes;
 	}
 	for _, migrationName := range []string{
 		"00007_users.sql", "00008_sessions.sql", "00009_outbox.sql",
-		"00010_progress.sql", "00011_outbox_transport_retries.sql",
+		"00010_progress.sql", "00011_outbox_transport_retries.sql", "00012_river.sql",
 	} {
 		if _, err := os.Stat(filepath.Join(existingMigrations, migrationName)); err != nil {
 			t.Errorf("existing6 missing allocated migration %s: %v", migrationName, err)
@@ -1423,8 +1424,8 @@ DROP TABLE legacy_notes;
 	if err := conn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
 		t.Fatalf("read existing6 schema version: %v", err)
 	}
-	if version != 11 {
-		t.Fatalf("existing6 schema version = %d, want 11", version)
+	if version != 12 {
+		t.Fatalf("existing6 schema version = %d, want 12", version)
 	}
 	var legacyExists bool
 	if err := conn.QueryRow(ctx, "SELECT to_regclass('legacy_notes') IS NOT NULL").Scan(&legacyExists); err != nil {

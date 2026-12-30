@@ -484,3 +484,72 @@ func TestBinarySIGTERMDrainsInFlightRequestAndExitsCleanly(t *testing.T) {
 		t.Fatalf("server did not stop after drain\n%s", output.String())
 	}
 }
+
+func TestRiverMigrationUpgradesPrecedingSchemaAndRepeats(t *testing.T) {
+	dsn := newTestDatabase(t)
+	ctx := context.Background()
+	pool := openTestPool(t, dsn)
+
+	preceding := fstest.MapFS{}
+	for _, name := range []string{
+		"00001_users.sql",
+		"00002_sessions.sql",
+		"00003_outbox.sql",
+		"00004_progress.sql",
+		"00005_outbox_transport_retries.sql",
+	} {
+		data, err := migrations.Files.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read preceding migration %s: %v", name, err)
+		}
+		preceding[name] = &fstest.MapFile{Data: data}
+	}
+	if err := postgres.Migrate(ctx, pool, preceding); err != nil {
+		t.Fatalf("apply preceding schema: %v", err)
+	}
+	var profileID string
+	if err := pool.QueryRow(
+		ctx,
+		"INSERT INTO profiles (display_name) VALUES ($1) RETURNING id::text",
+		"Upgrade User",
+	).Scan(&profileID); err != nil {
+		t.Fatalf("seed profile before river migration: %v", err)
+	}
+
+	if err := migrations.Up(ctx, pool); err != nil {
+		t.Fatalf("upgrade with river migration: %v", err)
+	}
+	var version int64
+	if err := pool.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version").Scan(&version); err != nil {
+		t.Fatalf("read schema version after river migration: %v", err)
+	}
+	if version < 6 {
+		t.Fatalf("schema version after river migration = %d, want at least 6", version)
+	}
+	for _, table := range []string{"river_job", "river_queue", "river_leader", "river_notification"} {
+		var exists bool
+		if err := pool.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", table).Scan(&exists); err != nil {
+			t.Fatalf("check river table %s: %v", table, err)
+		}
+		if !exists {
+			t.Fatalf("river migration did not create table %s", table)
+		}
+	}
+	if err := migrations.Ready(ctx, pool); err != nil {
+		t.Fatalf("readiness after river migration: %v", err)
+	}
+	if err := migrations.Up(ctx, pool); err != nil {
+		t.Fatalf("repeat migration with river schema: %v", err)
+	}
+	var displayName string
+	if err := pool.QueryRow(
+		ctx,
+		"SELECT display_name FROM profiles WHERE id = $1::uuid",
+		profileID,
+	).Scan(&displayName); err != nil {
+		t.Fatalf("read profile after repeat migration: %v", err)
+	}
+	if displayName != "Upgrade User" {
+		t.Fatalf("display_name after repeat migration = %q, want Upgrade User", displayName)
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
 	"example.com/you/framework/internal/scaffold/starter/internal/progress"
+	"example.com/you/framework/jobs"
 	"example.com/you/framework/postgres"
 	"example.com/you/framework/rabbit"
 	"example.com/you/framework/telemetry"
@@ -27,6 +28,7 @@ type workerOptions struct {
 	Logger        *slog.Logger
 	Registry      *prometheus.Registry
 	AdminListener net.Listener
+	RegisterJobs  func(jobs.Registrar)
 }
 
 type workerHost struct {
@@ -40,6 +42,7 @@ type workerHost struct {
 	rabbit        rabbit.Config
 	rabbitMetrics *telemetry.RabbitMetrics
 	subscriptions []rabbit.Subscription
+	jobClient     *jobs.Client
 	draining      atomic.Bool
 }
 
@@ -104,6 +107,22 @@ func newWorker(ctx context.Context, cfg config.WorkerConfig, opts workerOptions)
 		return nil, fmt.Errorf("register worker pool metrics: %w", err)
 	}
 
+	jobRegistry := jobs.NewRegistry()
+	if opts.RegisterJobs != nil {
+		opts.RegisterJobs(jobRegistry.Register)
+	}
+	var jobClient *jobs.Client
+	if !jobRegistry.Empty() {
+		jobMetrics, err := jobs.NewMetrics(registry, pool)
+		if err != nil {
+			return nil, fmt.Errorf("register worker job metrics: %w", err)
+		}
+		jobClient, err = jobs.NewClient(pool, jobRegistry, logger.With("app", "jobs"), jobMetrics)
+		if err != nil {
+			return nil, fmt.Errorf("create worker job client: %w", err)
+		}
+	}
+
 	progressApp, err := progress.New(pool, progress.Config{Queue: cfg.ProgressQueue})
 	if err != nil {
 		return nil, err
@@ -127,6 +146,7 @@ func newWorker(ctx context.Context, cfg config.WorkerConfig, opts workerOptions)
 		rabbit:        rabbitCfg,
 		rabbitMetrics: rabbitMetrics,
 		subscriptions: subscriptions,
+		jobClient:     jobClient,
 	}
 	host.adminServer = &http.Server{
 		Handler:           host.adminHandler(),
@@ -215,6 +235,16 @@ func (w *workerHost) run(ctx context.Context) error {
 		}
 	}
 
+	if w.jobClient != nil {
+		if err := w.jobClient.Start(context.WithoutCancel(ctx)); err != nil {
+			stopListeners()
+			listeners.Wait()
+			w.pool.Close()
+			return fmt.Errorf("start worker job client: %w", err)
+		}
+		w.logger.Info("worker jobs started")
+	}
+
 	adminResult := make(chan error, 1)
 	go func() {
 		adminResult <- normalizeServeError(w.adminServer.Serve(w.adminListener))
@@ -256,6 +286,16 @@ func (w *workerHost) run(ctx context.Context) error {
 	case <-listenersDone:
 	case <-shutdownCtx.Done():
 		errs = append(errs, errors.New("worker listeners did not stop before shutdown timeout"))
+	}
+	if w.jobClient != nil {
+		if err := w.jobClient.Stop(shutdownCtx); err != nil {
+			w.logger.Warn("worker jobs did not drain before shutdown timeout", "error_class", "shutdown_timeout")
+			hardCtx, cancelHard := context.WithTimeout(context.Background(), 2*time.Second)
+			if cancelErr := w.jobClient.StopAndCancel(hardCtx); cancelErr != nil {
+				errs = append(errs, fmt.Errorf("cancel worker jobs: %w", cancelErr))
+			}
+			cancelHard()
+		}
 	}
 	w.pool.Close()
 	w.logger.Info("worker stopped")

@@ -18,6 +18,7 @@ import (
 	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
+	"example.com/you/framework/jobs"
 	"example.com/you/framework/outbox"
 	"example.com/you/framework/postgres"
 	"example.com/you/framework/rabbit"
@@ -31,6 +32,7 @@ type hostOptions struct {
 	AdminListener   net.Listener
 	ExtraRoutes     func(chi.Router)
 	OutboxPublisher outbox.PublishFunc
+	RegisterJobs    func(jobs.Registrar)
 }
 
 type host struct {
@@ -50,6 +52,7 @@ type host struct {
 	outbox          *outbox.Relay
 	outboxPublisher outbox.PublishFunc
 	rabbit          *rabbit.Publisher
+	jobs            *jobs.Client
 	draining        atomic.Bool
 }
 
@@ -78,6 +81,15 @@ func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, e
 		return nil, err
 	}
 	cleanups = append(cleanups, pool.Close)
+
+	jobRegistry := jobs.NewRegistry()
+	if opts.RegisterJobs != nil {
+		opts.RegisterJobs(jobRegistry.Register)
+	}
+	jobClient, err := jobs.NewInsertClient(pool, jobRegistry)
+	if err != nil {
+		return nil, fmt.Errorf("create insert-only job client: %w", err)
+	}
 
 	httpListener, adminListener, closeListeners, err := openHostListeners(cfg, opts)
 	if err != nil {
@@ -131,6 +143,7 @@ func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, e
 		outbox:          relay,
 		outboxPublisher: publisher,
 		rabbit:          rabbitPublisher,
+		jobs:            jobClient,
 	}
 	router, err := h.buildRouter(ctx, opts, metrics.mcp)
 	if err != nil {
