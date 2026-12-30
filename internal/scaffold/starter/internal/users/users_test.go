@@ -2,12 +2,17 @@ package users
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -15,7 +20,8 @@ import (
 	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/store"
+	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress/api"
+	"example.com/you/framework/problem"
 )
 
 const testUserID = "11111111-1111-4111-8111-111111111111"
@@ -24,17 +30,64 @@ type fixture struct {
 	pool    *pgxpool.Pool
 	service *domain.Service
 	schema  string
+	router  chi.Router
+	actor   identity.Actor
 }
 
 func withUsers(t *testing.T, fn func(*fixture)) {
 	t.Helper()
 	apptest.WithPostgres(t, migrations.Files, func(db apptest.Postgres) {
+		app, err := New(db.Pool, Config{})
+		if err != nil {
+			t.Fatalf("create users app: %v", err)
+		}
+		router := chi.NewRouter()
+		app.Routes(router)
 		fn(&fixture{
 			pool:    db.Pool,
-			service: domain.New(store.New(db.Pool)),
+			service: app.users,
 			schema:  db.Schema,
+			router:  router,
+			actor:   identity.Actor{UserID: testUserID},
 		})
 	})
+}
+
+func (f *fixture) Do(t *testing.T, method, path string, authenticated bool) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, nil)
+	var handler http.Handler = f.router
+	if authenticated {
+		handler = testActor(f.actor)(handler)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func (f *fixture) GetMe(t *testing.T) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.Do(t, http.MethodGet, "/v1/users/me", true)
+}
+
+func (f *fixture) GetMeAnonymous(t *testing.T) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.Do(t, http.MethodGet, "/v1/users/me", false)
+}
+
+func (f *fixture) Exec(t *testing.T, query string) {
+	t.Helper()
+	if _, err := f.pool.Exec(context.Background(), query); err != nil {
+		t.Fatalf("exec %q: %v", query, err)
+	}
+}
+
+func testActor(actor identity.Actor) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(identity.WithActor(r.Context(), actor)))
+		})
+	}
 }
 
 func (f *fixture) SeedProfile(t *testing.T, actor identity.Actor, displayName string) {
@@ -140,6 +193,111 @@ func TestCancelledLookupStops(t *testing.T) {
 			t.Fatalf("cancelled Me error = %v, want context.Canceled", err)
 		}
 	})
+}
+
+func TestGetMeReturnsSeededProfile(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		actor := identity.Actor{UserID: testUserID}
+		f.SeedProfile(t, actor, "Ada Lovelace")
+
+		rec := f.GetMe(t)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		if contentType := rec.Header().Get("Content-Type"); contentType != "application/json" {
+			t.Fatalf("Content-Type = %q, want application/json", contentType)
+		}
+		var profile api.Profile
+		if err := json.Unmarshal(rec.Body.Bytes(), &profile); err != nil {
+			t.Fatalf("decode profile response: %v", err)
+		}
+		if profile.Id != actor.UserID {
+			t.Fatalf("profile ID = %q, want %q", profile.Id, actor.UserID)
+		}
+		if profile.Name == nil || *profile.Name != "Ada Lovelace" {
+			t.Fatalf("profile name = %v, want %q", profile.Name, "Ada Lovelace")
+		}
+	})
+}
+
+func TestAnonymousGetMeStopsBeforeUseCase(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		rec := f.GetMeAnonymous(t)
+		wantProblem(t, rec, http.StatusUnauthorized, problem.TypeUnauthorized)
+		if challenge := rec.Header().Get("WWW-Authenticate"); challenge != "Bearer" {
+			t.Fatalf("WWW-Authenticate = %q, want Bearer", challenge)
+		}
+	})
+}
+
+func TestGetMeMissingProfileReturnsNotFoundProblem(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		rec := f.GetMe(t)
+		wantProblem(t, rec, http.StatusNotFound, problem.TypeNotFound)
+		body := rec.Body.String()
+		if strings.Contains(body, "profile:") || strings.Contains(body, "users: me") {
+			t.Fatalf("problem response leaked internal error: %s", body)
+		}
+	})
+}
+
+func TestWrongMethodReturnsMethodNotAllowedProblem(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+
+		rec := f.Do(t, http.MethodPost, "/v1/users/me", true)
+		wantProblem(t, rec, http.StatusMethodNotAllowed, problem.TypeMethodNotAllowed)
+		if allow := rec.Header().Get("Allow"); !strings.Contains(allow, http.MethodGet) {
+			t.Fatalf("Allow = %q, want GET", allow)
+		}
+	})
+}
+
+func TestUnexpectedStoreErrorReturnsSafeInternalProblem(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.Exec(t, "ALTER TABLE profiles RENAME TO profiles_unavailable")
+
+		rec := f.GetMe(t)
+		wantProblem(t, rec, http.StatusInternalServerError, problem.TypeInternal)
+		body := rec.Body.String()
+		for _, leaked := range []string{"profiles", "SQLSTATE", "query profile", "users: me"} {
+			if strings.Contains(body, leaked) {
+				t.Fatalf("problem response leaked %q: %s", leaked, body)
+			}
+		}
+	})
+}
+
+func wantProblem(
+	t *testing.T,
+	rec *httptest.ResponseRecorder,
+	status int,
+	typeURI string,
+) problem.Problem {
+	t.Helper()
+	if rec.Code != status {
+		t.Fatalf("status = %d, want %d; body: %s", rec.Code, status, rec.Body.String())
+	}
+	if contentType := rec.Header().Get("Content-Type"); contentType != problem.ContentType {
+		t.Fatalf("Content-Type = %q, want %q", contentType, problem.ContentType)
+	}
+	var p problem.Problem
+	if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+		t.Fatalf("decode problem response: %v; body: %s", err, rec.Body.String())
+	}
+	if p.Status != status {
+		t.Fatalf("problem status = %d, want %d", p.Status, status)
+	}
+	if p.Type != typeURI {
+		t.Fatalf("problem type = %q, want %q", p.Type, typeURI)
+	}
+	if p.Title != http.StatusText(status) {
+		t.Fatalf("problem title = %q, want %q", p.Title, http.StatusText(status))
+	}
+	if p.Detail == "" {
+		t.Fatal("problem detail is empty")
+	}
+	return p
 }
 
 func assertSchemasRemoved(t *testing.T, schemas []string) {

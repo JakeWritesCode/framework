@@ -5,6 +5,8 @@ run:
 
 linters:
   default: standard
+  exclusions:
+    generated: lax
 
 formatters:
   enable:
@@ -12,3 +14,5 @@ formatters:
   settings:
     gofumpt:
       module-path: example.com/you/framework
+  exclusions:
+    generated: lax

@@ -33,10 +33,10 @@ func (s *Store) Profile(ctx context.Context, userID string) (domain.Profile, err
 		userID,
 	).Scan(&profile.ID, &profile.DisplayName)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.Profile{}, fmt.Errorf("profile %s: %w", userID, domain.ErrProfileNotFound)
+		return domain.Profile{}, fmt.Errorf("profile: %w", domain.ErrProfileNotFound)
 	}
 	if err != nil {
-		return domain.Profile{}, fmt.Errorf("query profile %s: %w", userID, err)
+		return domain.Profile{}, fmt.Errorf("query profile: %w", err)
 	}
 	return profile, nil
 }
