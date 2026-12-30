@@ -25,7 +25,15 @@ type Config struct {
 	MCP      MCPConfig
 	Auth     AuthConfig
 	Outbox   outbox.Config
+	Rabbit   RabbitConfig
 	Log      telemetry.LoggerConfig
+}
+
+// RabbitConfig configures the optional RabbitMQ publisher.
+type RabbitConfig struct {
+	URL            string
+	Exchange       string
+	ExpectedQueues []string
 }
 
 // HTTPConfig configures the public HTTP listener and shutdown deadline.
@@ -214,6 +222,11 @@ func Load(getenv func(string) string) (Config, error) {
 			HTTPTimeout:            httpTimeout,
 		},
 		Outbox: outboxConfig,
+		Rabbit: RabbitConfig{
+			URL:            strings.TrimSpace(getenv("RABBIT_URL")),
+			Exchange:       strings.TrimSpace(getenv("RABBIT_EXCHANGE")),
+			ExpectedQueues: splitCSV(getenv("RABBIT_EXPECTED_QUEUES")),
+		},
 		Log: telemetry.LoggerConfig{
 			Level:       level,
 			JSON:        jsonLogs,

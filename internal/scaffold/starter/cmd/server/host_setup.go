@@ -23,6 +23,7 @@ type hostMetrics struct {
 	http   *telemetry.HTTPMetrics
 	mcp    *telemetry.MCPMetrics
 	outbox *telemetry.OutboxMetrics
+	rabbit *telemetry.RabbitMetrics
 }
 
 func hostRegistry(opts hostOptions) (*prometheus.Registry, error) {
@@ -71,10 +72,19 @@ func registerHostMetrics(registry *prometheus.Registry, pool *pgxpool.Pool, pool
 	if err != nil {
 		return hostMetrics{}, fmt.Errorf("register outbox metrics: %w", err)
 	}
+	rabbitMetrics, err := telemetry.NewRabbitMetrics(registry)
+	if err != nil {
+		return hostMetrics{}, fmt.Errorf("register RabbitMQ metrics: %w", err)
+	}
 	if err := registry.Register(telemetry.NewPoolCollector(pool, poolName)); err != nil {
 		return hostMetrics{}, fmt.Errorf("register pool metrics: %w", err)
 	}
-	return hostMetrics{http: httpMetrics, mcp: mcpMetrics, outbox: outboxMetrics}, nil
+	return hostMetrics{
+		http:   httpMetrics,
+		mcp:    mcpMetrics,
+		outbox: outboxMetrics,
+		rabbit: rabbitMetrics,
+	}, nil
 }
 
 func identityConfig(cfg config.AuthConfig) identity.Config {

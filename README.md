@@ -3,7 +3,8 @@
 A Go starter for building apps that share a Postgres database. The bundled
 `users` app includes migrations, OIDC browser sign-in, signed API and MCP
 access-token verification, profile read/update/delete endpoints, a
-transactional outbox and host telemetry. The scaffolding CLI is future work.
+transactional outbox, optional RabbitMQ delivery through an opt-in `progress`
+subscriber and host telemetry. The scaffolding CLI is future work.
 
 ## Run the starter
 
@@ -49,7 +50,10 @@ checks the process and `/readyz` requires the migrated schema. Account deletion
 writes `users.deleted.v1` to the outbox: `OUTBOX_MODE=pending` is the example
 default, while `OUTBOX_MODE=local_only` records bounded local-only rows. The
 host schedules an outbox relay pass; pending rows wait until a publisher is
-configured, while queue depth, oldest pending age and failures are reported. Stop `serve`
+configured, while queue depth, oldest pending age and failures are reported.
+Set `RABBIT_URL` and optionally `RABBIT_EXCHANGE` to publish pending events
+through RabbitMQ; run the example subscriber with `go run ./cmd/progress`.
+Without `RABBIT_URL`, the default starter stays broker-free. Stop `serve`
 with SIGTERM or Ctrl-C so in-flight requests drain; `docker compose down`
 stops Postgres without deleting its volume.
 
@@ -58,7 +62,9 @@ stops Postgres without deleting its volume.
 From the repository root, `make check` builds, lints and runs the fast Go
 suite without Docker. `make test-postgres` runs the full suite against a
 disposable Postgres database. Authentication flows are verified against the
-local test issuer in `make test-postgres`.
+local test issuer in `make test-postgres`. `make test-rabbit` adds a
+disposable RabbitMQ service for confirms, returns, retries, dead-lettering and
+end-to-end progress delivery.
 
 ## Documentation
 

@@ -18,3 +18,18 @@ services:
 
 volumes:
   postgres_data:
+
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    profiles: ["rabbit"]
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: framework
+      RABBITMQ_DEFAULT_PASS: framework
+    ports:
+      - "127.0.0.1:${RABBIT_PORT:-5672}:5672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30

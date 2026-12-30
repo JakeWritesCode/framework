@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -25,9 +26,12 @@ import (
 	"example.com/you/framework/identity/authtest"
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
+	"example.com/you/framework/internal/scaffold/starter/internal/progress"
+	"example.com/you/framework/internal/scaffold/starter/internal/users/events"
 	"example.com/you/framework/outbox"
 	"example.com/you/framework/postgres"
 	"example.com/you/framework/problem"
+	"example.com/you/framework/rabbit"
 	"example.com/you/framework/telemetry"
 )
 
@@ -1150,6 +1154,142 @@ func TestHostSchedulesOutboxRelayAndStops(t *testing.T) {
 	waitFor(t, "outbox publish metric", func() bool {
 		return counterValue(t, h.registry, "framework_outbox_publish_total", map[string]string{
 			"event_type": "users.deleted.v1", "outcome": "sent",
+		}) == 1
+	})
+	cancel()
+	select {
+	case err := <-done:
+		stopped = true
+		if err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("host did not stop")
+	}
+}
+
+func hostTestRabbitURL(t *testing.T) string {
+	t.Helper()
+	url := os.Getenv("FRAMEWORK_TEST_RABBIT_URL")
+	if url == "" {
+		if os.Getenv("FRAMEWORK_REQUIRE_RABBIT") == "1" {
+			t.Fatal("FRAMEWORK_TEST_RABBIT_URL is required when FRAMEWORK_REQUIRE_RABBIT=1")
+		}
+		t.Skip("FRAMEWORK_TEST_RABBIT_URL is not set; run make test-rabbit")
+	}
+	return url
+}
+
+func TestHostPublishesOutboxThroughRabbitToProgressConsumer(t *testing.T) {
+	rabbitURL := hostTestRabbitURL(t)
+	dsn := newTestDatabase(t)
+	applyMigrations(t, dsn)
+	pool := openTestPool(t, dsn)
+	progressApp, err := progress.New(pool)
+	if err != nil {
+		t.Fatalf("create progress app: %v", err)
+	}
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	exchange := "host.test." + suffix
+	queue := "host.progress." + suffix
+
+	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
+	consumer, err := rabbit.NewConsumer(consumerCtx, rabbit.ConsumerConfig{
+		Config:         rabbit.Config{URL: rabbitURL, Exchange: exchange},
+		Queue:          queue,
+		RoutingKeys:    []string{events.UserDeletedV1Type},
+		MaxAttempts:    3,
+		RetryDelay:     20 * time.Millisecond,
+		HandlerTimeout: 2 * time.Second,
+	}, progressApp.HandleUserDeleted)
+	if err != nil {
+		cancelConsumer()
+		t.Fatalf("create progress consumer: %v", err)
+	}
+	consumerDone := make(chan error, 1)
+	go func() {
+		consumerDone <- consumer.Run(consumerCtx)
+	}()
+	t.Cleanup(func() {
+		cancelConsumer()
+		select {
+		case err := <-consumerDone:
+			if err != nil {
+				t.Errorf("consumer run: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("consumer did not stop")
+		}
+	})
+
+	cfg := hostTestConfig(t, dsn)
+	cfg.Rabbit = config.RabbitConfig{
+		URL:            rabbitURL,
+		Exchange:       exchange,
+		ExpectedQueues: []string{queue},
+	}
+	cfg.Outbox.RelayInterval = 10 * time.Millisecond
+	h, err := newHost(context.Background(), cfg, hostOptions{
+		Logger: hostTestLogger(&syncBuffer{}),
+	})
+	if err != nil {
+		t.Fatalf("create host: %v", err)
+	}
+	if _, err := h.pool.Exec(
+		context.Background(),
+		"INSERT INTO progress (user_id, completed) VALUES ($1::uuid, 42)",
+		hostTestUserID,
+	); err != nil {
+		t.Fatalf("seed progress: %v", err)
+	}
+	envelope, err := outbox.NewEnvelope(
+		events.UserDeletedV1Type,
+		events.UserDeletedV1{UserID: hostTestUserID},
+		time.Now().UTC(),
+		"host-rabbit-req",
+	)
+	if err != nil {
+		t.Fatalf("new envelope: %v", err)
+	}
+	if err := pgx.BeginFunc(context.Background(), h.pool, func(tx pgx.Tx) error {
+		return outbox.Insert(context.Background(), tx, cfg.Outbox, envelope)
+	}); err != nil {
+		t.Fatalf("insert outbox event: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- h.serve(ctx)
+	}()
+	stopped := false
+	t.Cleanup(func() {
+		cancel()
+		if stopped {
+			return
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("serve: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("host did not stop")
+		}
+	})
+
+	waitFor(t, "progress deleted through host Rabbit publisher", func() bool {
+		var count int
+		err := h.pool.QueryRow(
+			context.Background(),
+			"SELECT count(*) FROM progress WHERE user_id = $1::uuid",
+			hostTestUserID,
+		).Scan(&count)
+		return err == nil && count == 0
+	})
+	waitFor(t, "Rabbit publish confirm metric", func() bool {
+		return counterValue(t, h.registry, "framework_rabbit_publish_total", map[string]string{
+			"exchange": exchange, "outcome": "confirmed",
 		}) == 1
 	})
 	cancel()

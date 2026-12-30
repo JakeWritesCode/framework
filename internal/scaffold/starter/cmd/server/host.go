@@ -20,6 +20,7 @@ import (
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
 	"example.com/you/framework/outbox"
 	"example.com/you/framework/postgres"
+	"example.com/you/framework/rabbit"
 	"example.com/you/framework/telemetry"
 )
 
@@ -48,6 +49,7 @@ type host struct {
 	tokens          *identity.AccessTokens
 	outbox          *outbox.Relay
 	outboxPublisher outbox.PublishFunc
+	rabbit          *rabbit.Publisher
 	draining        atomic.Bool
 }
 
@@ -97,6 +99,25 @@ func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, e
 	if err != nil {
 		return nil, fmt.Errorf("create outbox relay: %w", err)
 	}
+	publisher := opts.OutboxPublisher
+	var rabbitPublisher *rabbit.Publisher
+	if publisher == nil && cfg.Rabbit.URL != "" {
+		rabbitPublisher, err = rabbit.NewPublisher(ctx, rabbit.PublisherConfig{
+			Config: rabbit.Config{
+				URL:      cfg.Rabbit.URL,
+				Exchange: cfg.Rabbit.Exchange,
+			},
+			ExpectedQueues: cfg.Rabbit.ExpectedQueues,
+			Metrics:        metrics.rabbit,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create RabbitMQ publisher: %w", err)
+		}
+		cleanups = append(cleanups, func() {
+			_ = rabbitPublisher.Close()
+		})
+		publisher = rabbitPublisher.Publish
+	}
 	h := &host{
 		cfg:             cfg,
 		logger:          logger,
@@ -107,7 +128,8 @@ func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, e
 		httpAddr:        httpListener.Addr().String(),
 		adminAddr:       adminListener.Addr().String(),
 		outbox:          relay,
-		outboxPublisher: opts.OutboxPublisher,
+		outboxPublisher: publisher,
+		rabbit:          rabbitPublisher,
 	}
 	router, err := h.buildRouter(ctx, opts, metrics.mcp)
 	if err != nil {
@@ -233,6 +255,9 @@ func (h *host) serve(ctx context.Context) error {
 
 	stopWorkers()
 	workers.Wait()
+	if h.rabbit != nil {
+		_ = h.rabbit.Close()
+	}
 	h.closeAccessTokens()
 	h.pool.Close()
 	h.logger.Info("server stopped")
