@@ -21,7 +21,10 @@ go tool framework init --with users
 keeping `example.com/you/framework` imports, pins the OpenAPI generator and
 runs `go mod tidy`. In an existing module, `go tool framework add users`
 installs the app with the next available migration numbers, leaves
-hand-written host files untouched and prints the host wiring to apply. `make test-starter` builds an unpublished candidate into a
+hand-written host files untouched and prints the host wiring to apply. Use
+`go tool framework startapp invoices` to scaffold an editable blank app for
+another domain with its own empty OpenAPI contract, events package and next
+migration; it prints the host wiring and exposes no operations until defined. `make test-starter` builds an unpublished candidate into a
 temporary local module proxy and verifies generation, migration, HTTP/MCP
 tests and OpenAPI regeneration outside this repository.
 

@@ -1,0 +1,33 @@
+// Package ingress serves the __NAME__ HTTP contract and MCP tools.
+package ingress
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+
+	"__MODULE__/internal/__NAME__/internal/domain"
+)
+
+// Config configures the __NAME__ HTTP ingress.
+type Config struct {
+	Credentials func(http.Handler) http.Handler
+}
+
+// HTTP implements the __NAME__ HTTP and MCP ingress.
+type HTTP struct {
+	service     *domain.Service
+	credentials func(http.Handler) http.Handler
+}
+
+// New creates the __NAME__ ingress.
+func New(service *domain.Service, cfg Config) (*HTTP, error) {
+	if service == nil {
+		return nil, errors.New("__NAME__ ingress: nil domain service")
+	}
+	return &HTTP{service: service, credentials: cfg.Credentials}, nil
+}
+
+// Routes mounts the __NAME__ HTTP routes. The generated contract has no paths yet.
+func (h *HTTP) Routes(_ chi.Router) {}

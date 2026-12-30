@@ -1,0 +1,60 @@
+package __NAME__
+
+import (
+	"context"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"example.com/you/framework/apptest"
+	"__MODULE__/internal/db/migrations"
+)
+
+type fixture struct {
+	app *App
+}
+
+func with__EXPORTED__(t *testing.T, fn func(*fixture)) {
+	t.Helper()
+	apptest.WithPostgres(t, migrations.Files, func(db apptest.Postgres) {
+		app, err := New(db.Pool, Config{})
+		if err != nil {
+			t.Fatalf("new __NAME__ app: %v", err)
+		}
+		fn(&fixture{app: app})
+	})
+}
+
+func TestBlank__EXPORTED__AppConstructsAndRegisters(t *testing.T) {
+	with__EXPORTED__(t, func(f *fixture) {
+		router := chi.NewRouter()
+		f.app.Routes(router)
+		if routes := router.Routes(); len(routes) != 0 {
+			t.Fatalf("blank __NAME__ app registered routes: %v", routes)
+		}
+		server := mcp.NewServer(&mcp.Implementation{Name: "__NAME__-test", Version: "test"}, nil)
+		f.app.RegisterTools(server)
+
+		ctx := context.Background()
+		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		serverSession, err := server.Connect(ctx, serverTransport, nil)
+		if err != nil {
+			t.Fatalf("connect MCP server: %v", err)
+		}
+		defer func() { _ = serverSession.Close() }()
+		client := mcp.NewClient(&mcp.Implementation{Name: "__NAME__-test-client", Version: "test"}, nil)
+		clientSession, err := client.Connect(ctx, clientTransport, nil)
+		if err != nil {
+			t.Fatalf("connect MCP client: %v", err)
+		}
+		defer func() { _ = clientSession.Close() }()
+		tools, err := clientSession.ListTools(ctx, nil)
+		if err != nil {
+			t.Fatalf("list MCP tools: %v", err)
+		}
+		if len(tools.Tools) != 0 {
+			t.Fatalf("blank __NAME__ app registered tools: %v", tools.Tools)
+		}
+	})
+}

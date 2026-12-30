@@ -155,6 +155,8 @@ func TestGeneratedProjectFromLocalProxy(t *testing.T) {
 		t.Fatalf("direct init did not select proxy candidate version:\n%s", directMod)
 	}
 	runTestCommand(t, ctx, directDir, baseEnv, "go", "build", "./...")
+
+	runStartAppScenario(t, ctx, projectDir, proxyChain, adminDSN, testURL.String(), baseEnv)
 }
 
 func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
@@ -731,4 +733,509 @@ func assertProjectSnapshotEqual(t *testing.T, before, after map[string][]byte, c
 			t.Errorf("%s: new file %s appeared", context, name)
 		}
 	}
+}
+
+func runStartAppScenario(
+	t *testing.T,
+	ctx context.Context,
+	projectDir, proxyChain, adminDSN, testURL string,
+	baseEnv []string,
+) {
+	t.Helper()
+	const modulePath = "example.com/garden"
+	testEnv := starterTestEnv(proxyChain, map[string]string{
+		"FRAMEWORK_REQUIRE_POSTGRES":  "1",
+		"FRAMEWORK_TEST_DATABASE_URL": adminDSN,
+		"FRAMEWORK_REQUIRE_RABBIT":    "",
+		"FRAMEWORK_TEST_RABBIT_URL":   "",
+	})
+	preserved := map[string][]byte{}
+	for _, relative := range []string{
+		"cmd/server/host_setup.go",
+		"cmd/server/host.go",
+		"cmd/server/main.go",
+		"internal/config/config.go",
+		"compose.yaml",
+		"internal/db/migrations/migrations.go",
+	} {
+		data, err := os.ReadFile(filepath.Join(projectDir, filepath.FromSlash(relative)))
+		if err != nil {
+			t.Fatalf("read preserved file %s before startapp: %v", relative, err)
+		}
+		preserved[relative] = data
+	}
+
+	startOutput := runTestCommandOutput(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "startapp", "invoices")
+	for _, want := range []string{
+		`"example.com/garden/internal/invoices"`,
+		`"example.com/you/framework/identity"`,
+		"invoicesApp, err := invoices.New(pool, invoices.Config{",
+		"invoicesApp.Routes(router)",
+		"invoicesApp.RegisterTools(mcpServer)",
+		"internal/db/migrations/00005_invoices.sql",
+	} {
+		if !strings.Contains(startOutput, want) {
+			t.Errorf("startapp output missing %q:\n%s", want, startOutput)
+		}
+	}
+	for _, required := range []string{
+		"internal/invoices/app.go",
+		"internal/invoices/internal/domain/domain.go",
+		"internal/invoices/internal/store/store.go",
+		"internal/invoices/internal/ingress/http.go",
+		"internal/invoices/internal/ingress/mcp.go",
+		"internal/invoices/internal/ingress/api/api.go",
+		"internal/invoices/internal/ingress/api/oapi-codegen.yaml",
+		"internal/invoices/internal/ingress/api/api.gen.go",
+		"internal/invoices/openapi.yaml",
+		"internal/invoices/events/events.go",
+		"internal/invoices/invoices_test.go",
+		"internal/db/migrations/00005_invoices.sql",
+	} {
+		if _, err := os.Stat(filepath.Join(projectDir, filepath.FromSlash(required))); err != nil {
+			t.Errorf("startapp did not create %s: %v", required, err)
+		}
+	}
+	for relative, before := range preserved {
+		after, err := os.ReadFile(filepath.Join(projectDir, filepath.FromSlash(relative)))
+		if err != nil {
+			t.Fatalf("read preserved file %s after startapp: %v", relative, err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Errorf("startapp modified hand-written file %s", relative)
+		}
+	}
+
+	// The blank app must construct, register with the host routers and expose
+	// no HTTP operations or MCP tools.
+	runTestCommand(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "./internal/invoices")
+
+	blankAPI, err := os.ReadFile(filepath.Join(projectDir, "internal/invoices/internal/ingress/api/api.gen.go"))
+	if err != nil {
+		t.Fatalf("read blank app bindings: %v", err)
+	}
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "generate", "./internal/invoices/internal/ingress/api")
+	regeneratedBlank, err := os.ReadFile(filepath.Join(projectDir, "internal/invoices/internal/ingress/api/api.gen.go"))
+	if err != nil {
+		t.Fatalf("read regenerated blank app bindings: %v", err)
+	}
+	if !bytes.Equal(blankAPI, regeneratedBlank) {
+		t.Fatal("regenerating blank app OpenAPI bindings changed api.gen.go")
+	}
+
+	migrationPath := filepath.Join(projectDir, "internal", "db", "migrations", "00005_invoices.sql")
+	filledMigration := `-- +goose Up
+CREATE TABLE invoices (
+    id text PRIMARY KEY,
+    customer text NOT NULL
+);
+
+INSERT INTO invoices (id, customer) VALUES ('inv-1', 'garden customer');
+
+-- +goose Down
+DROP TABLE invoices;
+`
+	if err := os.WriteFile(migrationPath, []byte(filledMigration), 0o644); err != nil {
+		t.Fatalf("fill invoices migration: %v", err)
+	}
+	openapiYAML := `openapi: 3.0.3
+info:
+  title: App API
+  version: 0.1.0
+paths:
+  /v1/invoice:
+    get:
+      operationId: getInvoice
+      responses:
+        "200":
+          description: Invoice
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Invoice'
+        "404":
+          description: Not found
+components:
+  schemas:
+    Invoice:
+      type: object
+      required: [id, customer]
+      properties:
+        id:
+          type: string
+        customer:
+          type: string
+`
+	if err := os.WriteFile(filepath.Join(projectDir, "internal", "invoices", "openapi.yaml"), []byte(openapiYAML), 0o644); err != nil {
+		t.Fatalf("write invoices OpenAPI contract: %v", err)
+	}
+	domainCode := `package domain
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+var ErrInvoiceNotFound = errors.New("invoice not found")
+
+type Invoice struct {
+	ID       string
+	Customer string
+}
+
+type Repository interface {
+	Invoice(ctx context.Context) (Invoice, error)
+}
+
+type Service struct {
+	repo Repository
+}
+
+func New(repo Repository) *Service {
+	return &Service{repo: repo}
+}
+
+func (s *Service) Invoice(ctx context.Context) (Invoice, error) {
+	invoice, err := s.repo.Invoice(ctx)
+	if err != nil {
+		return Invoice{}, fmt.Errorf("invoices: invoice: %w", err)
+	}
+	return invoice, nil
+}
+`
+	storeCode := `package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/garden/internal/invoices/internal/domain"
+)
+
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+func New(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool}
+}
+
+func (s *Store) Invoice(ctx context.Context) (domain.Invoice, error) {
+	var invoice domain.Invoice
+	err := s.pool.QueryRow(ctx, "SELECT id, customer FROM invoices ORDER BY id LIMIT 1").Scan(&invoice.ID, &invoice.Customer)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Invoice{}, fmt.Errorf("invoice: %w", domain.ErrInvoiceNotFound)
+	}
+	if err != nil {
+		return domain.Invoice{}, fmt.Errorf("query invoice: %w", err)
+	}
+	return invoice, nil
+}
+`
+	httpCode := `package ingress
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+
+	"example.com/garden/internal/invoices/internal/domain"
+	"example.com/garden/internal/invoices/internal/ingress/api"
+)
+
+type Config struct {
+	Credentials func(http.Handler) http.Handler
+}
+
+type HTTP struct {
+	service     *domain.Service
+	credentials func(http.Handler) http.Handler
+}
+
+func New(service *domain.Service, cfg Config) (*HTTP, error) {
+	if service == nil {
+		return nil, errors.New("invoices ingress: nil domain service")
+	}
+	return &HTTP{service: service, credentials: cfg.Credentials}, nil
+}
+
+func (h *HTTP) Routes(router chi.Router) {
+	strict := api.NewStrictHandler(h, nil)
+	api.HandlerWithOptions(strict, api.ChiServerOptions{BaseRouter: router})
+}
+
+func (h *HTTP) GetInvoice(ctx context.Context, _ api.GetInvoiceRequestObject) (api.GetInvoiceResponseObject, error) {
+	invoice, err := h.service.Invoice(ctx)
+	if errors.Is(err, domain.ErrInvoiceNotFound) {
+		return api.GetInvoice404Response{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return api.GetInvoice200JSONResponse{Id: invoice.ID, Customer: invoice.Customer}, nil
+}
+`
+	mcpCode := `package ingress
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"example.com/garden/internal/invoices/internal/domain"
+)
+
+const invoiceOutputSchema = ` + "`" + `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "id": {"type": "string"},
+    "customer": {"type": "string"}
+  },
+  "required": ["id", "customer"],
+  "additionalProperties": false
+}` + "`" + `
+
+type getInvoiceInput struct{}
+
+type invoiceOutput struct {
+	ID       string ` + "`" + `json:"id"` + "`" + `
+	Customer string ` + "`" + `json:"customer"` + "`" + `
+}
+
+func (h *HTTP) RegisterTools(server *mcp.Server) {
+	if server == nil {
+		return
+	}
+	tool := &mcp.Tool{
+		Name:         "get_invoice",
+		Title:        "Get invoice",
+		Description:  "Return the seeded invoice row.",
+		InputSchema:  json.RawMessage(` + "`" + `{"type":"object","properties":{},"additionalProperties":false}` + "`" + `),
+		OutputSchema: json.RawMessage(invoiceOutputSchema),
+	}
+	mcp.AddTool(server, tool, h.getInvoiceTool)
+}
+
+func (h *HTTP) getInvoiceTool(ctx context.Context, _ *mcp.CallToolRequest, _ getInvoiceInput) (*mcp.CallToolResult, invoiceOutput, error) {
+	invoice, err := h.service.Invoice(ctx)
+	if errors.Is(err, domain.ErrInvoiceNotFound) {
+		return nil, invoiceOutput{}, errors.New("invoice not found")
+	}
+	if err != nil {
+		return nil, invoiceOutput{}, errors.New("invoice unavailable")
+	}
+	return nil, invoiceOutput{ID: invoice.ID, Customer: invoice.Customer}, nil
+}
+`
+	testCode := `package invoices
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"example.com/you/framework/apptest"
+	"example.com/garden/internal/db/migrations"
+)
+
+type fixture struct {
+	app *App
+}
+
+func withInvoices(t *testing.T, fn func(*fixture)) {
+	t.Helper()
+	apptest.WithPostgres(t, migrations.Files, func(db apptest.Postgres) {
+		app, err := New(db.Pool, Config{})
+		if err != nil {
+			t.Fatalf("new invoices app: %v", err)
+		}
+		fn(&fixture{app: app})
+	})
+}
+
+func TestInvoiceHTTPAndMCPReturnSameRow(t *testing.T) {
+	withInvoices(t, func(f *fixture) {
+		router := chi.NewRouter()
+		f.app.Routes(router)
+		request := httptest.NewRequest(http.MethodGet, "/v1/invoice", nil)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("HTTP status = %d, body = %s", response.Code, response.Body.String())
+		}
+		var httpInvoice struct {
+			ID       string ` + "`" + `json:"id"` + "`" + `
+			Customer string ` + "`" + `json:"customer"` + "`" + `
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &httpInvoice); err != nil {
+			t.Fatalf("decode HTTP invoice: %v", err)
+		}
+		if httpInvoice.ID == "" || httpInvoice.Customer != "garden customer" {
+			t.Fatalf("HTTP invoice = %+v, want seeded row", httpInvoice)
+		}
+
+		server := mcp.NewServer(&mcp.Implementation{Name: "invoices-test", Version: "test"}, nil)
+		f.app.RegisterTools(server)
+		ctx := context.Background()
+		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		serverSession, err := server.Connect(ctx, serverTransport, nil)
+		if err != nil {
+			t.Fatalf("connect MCP server: %v", err)
+		}
+		defer func() { _ = serverSession.Close() }()
+		client := mcp.NewClient(&mcp.Implementation{Name: "invoices-test-client", Version: "test"}, nil)
+		clientSession, err := client.Connect(ctx, clientTransport, nil)
+		if err != nil {
+			t.Fatalf("connect MCP client: %v", err)
+		}
+		defer func() { _ = clientSession.Close() }()
+		result, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "get_invoice"})
+		if err != nil {
+			t.Fatalf("call get_invoice: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("get_invoice returned tool error: %v", result.Content)
+		}
+		data, err := json.Marshal(result.StructuredContent)
+		if err != nil {
+			t.Fatalf("encode MCP invoice: %v", err)
+		}
+		var mcpInvoice struct {
+			ID       string ` + "`" + `json:"id"` + "`" + `
+			Customer string ` + "`" + `json:"customer"` + "`" + `
+		}
+		if err := json.Unmarshal(data, &mcpInvoice); err != nil {
+			t.Fatalf("decode MCP invoice: %v", err)
+		}
+		if mcpInvoice != httpInvoice {
+			t.Fatalf("MCP invoice %+v != HTTP invoice %+v", mcpInvoice, httpInvoice)
+		}
+	})
+}
+`
+	for relative, content := range map[string]string{
+		"internal/invoices/internal/domain/domain.go": domainCode,
+		"internal/invoices/internal/store/store.go":   storeCode,
+		"internal/invoices/internal/ingress/http.go":  httpCode,
+		"internal/invoices/internal/ingress/mcp.go":   mcpCode,
+		"internal/invoices/invoices_test.go":          testCode,
+	} {
+		if err := os.WriteFile(filepath.Join(projectDir, filepath.FromSlash(relative)), []byte(content), 0o644); err != nil {
+			t.Fatalf("write invoice implementation %s: %v", relative, err)
+		}
+	}
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "generate", "./internal/invoices/internal/ingress/api")
+	patchHostForInvoices(t, ctx, projectDir, modulePath, baseEnv)
+
+	runTestCommand(t, ctx, projectDir, starterTestEnv(proxyChain, map[string]string{
+		"DATABASE_URL": testURL,
+	}), "go", "run", "./cmd/server", "migrate")
+	migrationConn, err := pgx.Connect(ctx, testURL)
+	if err != nil {
+		t.Fatalf("connect migrated project database: %v", err)
+	}
+	defer func() { _ = migrationConn.Close(context.Background()) }()
+	var invoiceCustomer string
+	if err := migrationConn.QueryRow(ctx, "SELECT customer FROM invoices WHERE id = 'inv-1'").Scan(&invoiceCustomer); err != nil {
+		t.Fatalf("read migrated invoice row: %v", err)
+	}
+	if invoiceCustomer != "garden customer" {
+		t.Fatalf("migrated invoice customer = %q", invoiceCustomer)
+	}
+	var schemaVersion int64
+	if err := migrationConn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&schemaVersion); err != nil {
+		t.Fatalf("read schema version after startapp migration: %v", err)
+	}
+	if schemaVersion != 5 {
+		t.Fatalf("schema version after invoices migration = %d, want 5", schemaVersion)
+	}
+
+	runTestCommand(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "./...")
+	invoiceTestOutput := runTestCommandOutput(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "-run", "TestInvoiceHTTPAndMCPReturnSameRow", "./internal/invoices")
+	if !strings.Contains(invoiceTestOutput, "ok") {
+		t.Fatalf("invoice HTTP/MCP test did not pass:\n%s", invoiceTestOutput)
+	}
+
+	beforeConflicts := snapshotProjectFiles(t, projectDir)
+	for _, invalidName := range []string{"../escape", "Invoices", "func", "foo/bar", "main"} {
+		output, err := runTestCommandOutputErr(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "startapp", invalidName)
+		if err == nil {
+			t.Fatalf("startapp %q succeeded, want error:\n%s", invalidName, output)
+		}
+		assertProjectSnapshotEqual(t, beforeConflicts, snapshotProjectFiles(t, projectDir), "invalid startapp "+invalidName)
+	}
+	for _, collidingName := range []string{"invoices", "users"} {
+		output, err := runTestCommandOutputErr(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "startapp", collidingName)
+		if err == nil {
+			t.Fatalf("startapp %q succeeded despite collision:\n%s", collidingName, output)
+		}
+		if !strings.Contains(output, "already exists") {
+			t.Fatalf("startapp %q collision output = %s", collidingName, output)
+		}
+		assertProjectSnapshotEqual(t, beforeConflicts, snapshotProjectFiles(t, projectDir), "colliding startapp "+collidingName)
+	}
+}
+
+func patchHostForInvoices(t *testing.T, ctx context.Context, projectDir, modulePath string, baseEnv []string) {
+	t.Helper()
+	path := filepath.Join(projectDir, "cmd", "server", "host_setup.go")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read host_setup.go for wiring: %v", err)
+	}
+	content := string(data)
+	replacements := []struct {
+		old string
+		new string
+	}{
+		{
+			old: "\t\"" + modulePath + "/internal/users\"\n",
+			new: "\t\"" + modulePath + "/internal/invoices\"\n\t\"" + modulePath + "/internal/users\"\n",
+		},
+		{
+			old: "\tservices.Access.SetAccounts(usersApp.Accounts())\n",
+			new: "\tservices.Access.SetAccounts(usersApp.Accounts())\n\n\tinvoicesApp, err := invoices.New(h.pool, invoices.Config{\n\t\tCredentials: identity.BrowserAndAPICredentials(services.Browser, services.Access),\n\t})\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"create invoices app: %w\", err)\n\t}\n",
+		},
+		{
+			old: "\tusersApp.Routes(router)\n",
+			new: "\tusersApp.Routes(router)\n\tinvoicesApp.Routes(router)\n",
+		},
+		{
+			old: "\tif err := h.mountMCP(router, usersApp, mcpMetrics); err != nil {\n",
+			new: "\tif err := h.mountMCP(router, usersApp, invoicesApp, mcpMetrics); err != nil {\n",
+		},
+		{
+			old: "\trouter chi.Router,\n\tusersApp *users.App,\n\tmcpMetrics *telemetry.MCPMetrics,\n) error {\n",
+			new: "\trouter chi.Router,\n\tusersApp *users.App,\n\tinvoicesApp *invoices.App,\n\tmcpMetrics *telemetry.MCPMetrics,\n) error {\n",
+		},
+		{
+			old: "\tusersApp.RegisterTools(mcpServer)\n",
+			new: "\tusersApp.RegisterTools(mcpServer)\n\tinvoicesApp.RegisterTools(mcpServer)\n",
+		},
+	}
+	for _, replacement := range replacements {
+		if !strings.Contains(content, replacement.old) {
+			t.Fatalf("host_setup.go wiring anchor not found:\n%s", replacement.old)
+		}
+		content = strings.Replace(content, replacement.old, replacement.new, 1)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write wired host_setup.go: %v", err)
+	}
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "fmt", "./cmd/server")
 }

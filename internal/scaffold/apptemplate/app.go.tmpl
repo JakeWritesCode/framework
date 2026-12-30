@@ -1,0 +1,51 @@
+// Package __NAME__ assembles the __NAME__ store, domain and ingress.
+package __NAME__
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"__MODULE__/internal/__NAME__/internal/domain"
+	"__MODULE__/internal/__NAME__/internal/ingress"
+	"__MODULE__/internal/__NAME__/internal/store"
+)
+
+// Config configures the __NAME__ application.
+type Config struct {
+	Credentials func(http.Handler) http.Handler
+}
+
+// App owns the __NAME__ domain service and ingress.
+type App struct {
+	service  *domain.Service
+	handlers *ingress.HTTP
+}
+
+// New assembles the __NAME__ application over the host pool.
+func New(pool *pgxpool.Pool, cfg Config) (*App, error) {
+	if pool == nil {
+		return nil, errors.New("__NAME__: nil pool")
+	}
+	repo := store.New(pool)
+	service := domain.New(repo)
+	handlers, err := ingress.New(service, ingress.Config{Credentials: cfg.Credentials})
+	if err != nil {
+		return nil, fmt.Errorf("__NAME__: %w", err)
+	}
+	return &App{service: service, handlers: handlers}, nil
+}
+
+// Routes mounts the __NAME__ HTTP routes on the host router.
+func (a *App) Routes(router chi.Router) {
+	a.handlers.Routes(router)
+}
+
+// RegisterTools registers the __NAME__ MCP tools on the host's shared server.
+func (a *App) RegisterTools(server *mcp.Server) {
+	a.handlers.RegisterTools(server)
+}

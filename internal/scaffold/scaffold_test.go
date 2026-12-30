@@ -249,3 +249,148 @@ func TestPlanAddUsersUsesFirstNumbersWhenProjectHasNoMigrations(t *testing.T) {
 		t.Error("fresh project should receive migrations.go")
 	}
 }
+
+func TestAppTemplateManifestPackagesOnlyExplicitFiles(t *testing.T) {
+	manifest := make(map[string]struct{}, len(appTemplateManifest))
+	for _, entry := range appTemplateManifest {
+		if _, duplicate := manifest[entry.Source]; duplicate {
+			t.Fatalf("duplicate app template manifest entry %q", entry.Source)
+		}
+		manifest[entry.Source] = struct{}{}
+		if _, err := fs.Stat(appTemplateFS, entry.Source); err != nil {
+			t.Fatalf("app template %q is not embedded: %v", entry.Source, err)
+		}
+	}
+	embedded := make(map[string]struct{})
+	if err := fs.WalkDir(appTemplateFS, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		embedded[path] = struct{}{}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk embedded app templates: %v", err)
+	}
+	if len(embedded) != len(manifest) {
+		t.Fatalf("embedded app template count = %d, manifest count = %d", len(embedded), len(manifest))
+	}
+	for path := range embedded {
+		if _, ok := manifest[path]; !ok {
+			t.Errorf("embedded app template %q is not in explicit manifest", path)
+		}
+	}
+}
+
+func TestRenderAppTemplateProducesBlankEditableApp(t *testing.T) {
+	files, migration, err := renderAppTemplate("example.com/garden", "invoices")
+	if err != nil {
+		t.Fatalf("render app template: %v", err)
+	}
+	for name, data := range files {
+		for _, token := range []string{"__NAME__", "__MODULE__", "__EXPORTED__"} {
+			if bytes.Contains(data, []byte(token)) {
+				t.Errorf("template file %s still contains placeholder %s", name, token)
+			}
+		}
+		if bytes.Contains(data, []byte(StarterImportPrefix)) {
+			t.Errorf("template file %s contains starter import prefix", name)
+		}
+	}
+	required := []string{
+		"internal/invoices/app.go",
+		"internal/invoices/internal/domain/domain.go",
+		"internal/invoices/internal/store/store.go",
+		"internal/invoices/internal/ingress/http.go",
+		"internal/invoices/internal/ingress/mcp.go",
+		"internal/invoices/internal/ingress/api/api.go",
+		"internal/invoices/internal/ingress/api/oapi-codegen.yaml",
+		"internal/invoices/internal/ingress/api/api.gen.go",
+		"internal/invoices/openapi.yaml",
+		"internal/invoices/events/events.go",
+		"internal/invoices/invoices_test.go",
+	}
+	for _, name := range required {
+		if _, ok := files[name]; !ok {
+			t.Errorf("rendered app missing %s", name)
+		}
+	}
+	app := string(files["internal/invoices/app.go"])
+	for _, want := range []string{
+		"package invoices",
+		`"example.com/garden/internal/invoices/internal/domain"`,
+		`"example.com/garden/internal/invoices/internal/ingress"`,
+		`"example.com/garden/internal/invoices/internal/store"`,
+		"func New(pool *pgxpool.Pool, cfg Config) (*App, error)",
+		"func (a *App) Routes(router chi.Router)",
+		"func (a *App) RegisterTools(server *mcp.Server)",
+	} {
+		if !strings.Contains(app, want) {
+			t.Errorf("rendered app.go missing %q:\n%s", want, app)
+		}
+	}
+	testFile := string(files["internal/invoices/invoices_test.go"])
+	for _, want := range []string{
+		"func withInvoices(t *testing.T, fn func(*fixture))",
+		"apptest.WithPostgres(t, migrations.Files",
+		"TestBlankInvoicesAppConstructsAndRegisters",
+		"mcp.NewInMemoryTransports()",
+	} {
+		if !strings.Contains(testFile, want) {
+			t.Errorf("rendered invoices_test.go missing %q:\n%s", want, testFile)
+		}
+	}
+	events := string(files["internal/invoices/events/events.go"])
+	if !strings.Contains(events, "invoices example.v1") && !strings.Contains(events, "invoices.example.v1") {
+		t.Errorf("rendered events example missing versioned type:\n%s", events)
+	}
+	openapi := string(files["internal/invoices/openapi.yaml"])
+	if !strings.Contains(openapi, "paths: {}") {
+		t.Errorf("blank app OpenAPI contract has paths:\n%s", openapi)
+	}
+	if !strings.Contains(string(migration), "-- +goose Up") || !strings.Contains(string(migration), "-- +goose Down") {
+		t.Errorf("rendered migration missing Goose Up/Down:\n%s", migration)
+	}
+	wiring := startAppWiring("example.com/garden", "invoices", "internal/db/migrations/00005_invoices.sql")
+	for _, want := range []string{
+		`"example.com/garden/internal/invoices"`,
+		`invoicesApp, err := invoices.New(pool, invoices.Config{`,
+		"invoicesApp.Routes(router)",
+		"invoicesApp.RegisterTools(mcpServer)",
+		"internal/db/migrations/00005_invoices.sql",
+	} {
+		if !strings.Contains(wiring, want) {
+			t.Errorf("startapp wiring missing %q:\n%s", want, wiring)
+		}
+	}
+}
+
+func TestValidateAppName(t *testing.T) {
+	for _, valid := range []string{"invoices", "billing", "billing_v2", "app2"} {
+		if err := validateAppName(valid); err != nil {
+			t.Errorf("validateAppName(%q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"Invoices",
+		"invoices-api",
+		"../invoices",
+		"foo/bar",
+		`foo\bar`,
+		"123",
+		"_invoices",
+		"func",
+		"select",
+		"type",
+		"package",
+		"main",
+		"invoices.v2",
+	} {
+		if err := validateAppName(invalid); err == nil {
+			t.Errorf("validateAppName(%q) = nil, want error", invalid)
+		}
+	}
+}

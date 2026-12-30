@@ -1,0 +1,14 @@
+// Package store implements __NAME__ persistence with pgx.
+package store
+
+import "github.com/jackc/pgx/v5/pgxpool"
+
+// Store reads and writes __NAME__ data in PostgreSQL.
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+// New creates a __NAME__ store over the host pool.
+func New(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool}
+}

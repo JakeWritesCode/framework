@@ -1,0 +1,12 @@
+// Package events defines the public versioned event contracts produced by __NAME__.
+package events
+
+// ExampleEventType demonstrates the durable event naming convention. Replace or
+// remove it when __NAME__ publishes its first fact.
+const ExampleEventType = "__NAME__.example.v1"
+
+// ExamplePayload is an example versioned payload. Keep wire fields simple and
+// add a checked-in compatibility fixture before publishing real events.
+type ExamplePayload struct {
+	ID string `json:"id"`
+}

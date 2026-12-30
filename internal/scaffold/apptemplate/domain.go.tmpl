@@ -1,0 +1,16 @@
+// Package domain contains the __NAME__ use cases and values.
+package domain
+
+// Repository is the persistence contract used by __NAME__ use cases.
+// Add methods here as use cases need them, then implement them in store.
+type Repository interface{}
+
+// Service implements the __NAME__ use cases.
+type Service struct {
+	repo Repository
+}
+
+// New creates a __NAME__ domain service.
+func New(repo Repository) *Service {
+	return &Service{repo: repo}
+}
