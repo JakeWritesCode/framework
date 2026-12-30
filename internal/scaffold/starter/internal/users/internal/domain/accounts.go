@@ -13,6 +13,7 @@ import (
 type AccountRepository interface {
 	EnsureAccount(ctx context.Context, external identity.ExternalIdentity) (identity.Account, error)
 	ActiveSession(ctx context.Context, userID string, sessionVersion int64) (bool, error)
+	ActiveAccount(ctx context.Context, issuer, subject string) (identity.Account, error)
 	DisableAccount(ctx context.Context, userID string) error
 	ReactivateAccount(ctx context.Context, userID string) error
 }
@@ -59,6 +60,22 @@ func (s *Service) ActiveSession(ctx context.Context, userID string, sessionVersi
 		return false, fmt.Errorf("users: active session: %w", err)
 	}
 	return active, nil
+}
+
+// ActiveAccount resolves an existing unblocked local account without creating one.
+func (s *Service) ActiveAccount(
+	ctx context.Context,
+	issuer string,
+	subject string,
+) (identity.Account, error) {
+	if strings.TrimSpace(issuer) == "" || strings.TrimSpace(subject) == "" {
+		return identity.Account{}, identity.ErrAccountNotActive
+	}
+	account, err := s.accounts.ActiveAccount(ctx, issuer, subject)
+	if err != nil {
+		return identity.Account{}, fmt.Errorf("users: active account: %w", err)
+	}
+	return account, nil
 }
 
 // DisableAccount blocks the account binding and increments its session version.

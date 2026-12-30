@@ -18,6 +18,7 @@ type Config struct {
 	Database postgres.Config
 	HTTP     HTTPConfig
 	Admin    AdminConfig
+	API      APIConfig
 	MCP      MCPConfig
 	Auth     AuthConfig
 	Log      telemetry.LoggerConfig
@@ -34,11 +35,18 @@ type AdminConfig struct {
 	Addr string
 }
 
+// APIConfig configures direct API bearer-token verification.
+type APIConfig struct {
+	Audience       string
+	AllowedClients []string
+}
+
 // MCPConfig configures the public MCP endpoint and its metadata.
 type MCPConfig struct {
 	Issuer         string
 	Resource       string
 	AllowedOrigins []string
+	AllowedClients []string
 }
 
 // AuthConfig configures OIDC browser sign-in and sessions.
@@ -117,10 +125,15 @@ func Load(getenv func(string) string) (Config, error) {
 		Admin: AdminConfig{
 			Addr: valueOr(getenv, "ADMIN_ADDR", "127.0.0.1:9090"),
 		},
+		API: APIConfig{
+			Audience:       strings.TrimSpace(getenv("API_AUDIENCE")),
+			AllowedClients: splitCSV(getenv("API_ALLOWED_CLIENTS")),
+		},
 		MCP: MCPConfig{
 			Issuer:         strings.TrimSpace(getenv("MCP_ISSUER")),
 			Resource:       strings.TrimSpace(getenv("MCP_RESOURCE")),
 			AllowedOrigins: splitCSV(getenv("MCP_ALLOWED_ORIGINS")),
+			AllowedClients: splitCSV(getenv("MCP_ALLOWED_CLIENTS")),
 		},
 		Auth: AuthConfig{
 			Issuer:                 strings.TrimSpace(getenv("AUTH_ISSUER")),

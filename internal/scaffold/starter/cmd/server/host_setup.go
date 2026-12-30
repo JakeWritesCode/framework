@@ -86,19 +86,49 @@ func identityConfig(cfg config.AuthConfig) identity.Config {
 }
 
 func (h *host) buildRouter(ctx context.Context, opts hostOptions, mcpMetrics *telemetry.MCPMetrics) (chi.Router, error) {
+	if h.cfg.MCP.Issuer != h.cfg.Auth.Issuer {
+		return nil, fmt.Errorf("MCP issuer %q must match auth issuer %q", h.cfg.MCP.Issuer, h.cfg.Auth.Issuer)
+	}
 	identityService, err := identity.New(ctx, h.pool, identityConfig(h.cfg.Auth))
 	if err != nil {
 		return nil, fmt.Errorf("create identity service: %w", err)
 	}
 	h.auth = identityService
 
+	accessTokens, err := identity.NewAccessTokens(ctx, identity.AccessConfig{
+		Issuer: h.cfg.Auth.Issuer,
+		API: identity.AccessAudience{
+			Audience:       h.cfg.API.Audience,
+			AllowedClients: h.cfg.API.AllowedClients,
+		},
+		MCP: identity.AccessAudience{
+			Audience:       h.cfg.MCP.Resource,
+			AllowedClients: h.cfg.MCP.AllowedClients,
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create access token verifier: %w", err)
+	}
+	h.tokens = accessTokens
+	built := false
+	defer func() {
+		if !built {
+			h.closeAccessTokens()
+		}
+	}()
+
 	usersApp, err := users.New(h.pool, users.Config{
-		Credentials: identityService.BrowserCredentials,
+		Credentials: identity.BrowserAndAPICredentials(
+			identityService,
+			accessTokens,
+			identity.APIScopeProfileRead,
+		),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create users app: %w", err)
 	}
 	identityService.SetAccounts(usersApp.Accounts())
+	accessTokens.SetAccounts(usersApp.Accounts())
 
 	router := chi.NewRouter()
 	router.Get("/healthz", h.health)
@@ -106,19 +136,19 @@ func (h *host) buildRouter(ctx context.Context, opts hostOptions, mcpMetrics *te
 	identityService.Routes(router)
 	usersApp.Routes(router)
 
-	if err := h.mountMCP(router, usersApp, opts, mcpMetrics); err != nil {
+	if err := h.mountMCP(router, usersApp, mcpMetrics); err != nil {
 		return nil, err
 	}
 	if opts.ExtraRoutes != nil {
 		opts.ExtraRoutes(router)
 	}
+	built = true
 	return router, nil
 }
 
 func (h *host) mountMCP(
 	router chi.Router,
 	usersApp *users.App,
-	opts hostOptions,
 	mcpMetrics *telemetry.MCPMetrics,
 ) error {
 	mcpServer := mcp.NewServer(&mcp.Implementation{
@@ -128,23 +158,15 @@ func (h *host) mountMCP(
 	usersApp.RegisterTools(mcpServer)
 	mcpServer.AddReceivingMiddleware(mcpMetrics.Middleware(h.logger.With("app", "mcp")))
 
-	resource := h.cfg.MCP.Resource
-	if resource == "" {
-		resource = resourceFromListener(h.httpListener)
-	}
-	verifier := opts.Verifier
-	if verifier == nil {
-		verifier = denyAllTokens
-	}
 	if err := identity.MountMCP(router, mcpServer, identity.MCPConfig{
 		Issuer:         h.cfg.MCP.Issuer,
-		Resource:       resource,
+		Resource:       h.cfg.MCP.Resource,
 		AllowedOrigins: h.cfg.MCP.AllowedOrigins,
-		Verifier:       verifier,
+		Verifier:       h.tokens.MCPTokenVerifier(),
 	}); err != nil {
 		return fmt.Errorf("mount MCP: %w", err)
 	}
-	h.mcpResource = resource
+	h.mcpResource = h.cfg.MCP.Resource
 	return nil
 }
 
@@ -165,15 +187,4 @@ func (h *host) configureServers(router chi.Router, httpMetrics *telemetry.HTTPMe
 		Handler:           adminMux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-}
-
-func resourceFromListener(listener net.Listener) string {
-	host, port, err := net.SplitHostPort(listener.Addr().String())
-	if err != nil {
-		return "http://" + listener.Addr().String() + "/mcp"
-	}
-	if host == "" || host == "::" || host == "0.0.0.0" {
-		host = "127.0.0.1"
-	}
-	return "http://" + net.JoinHostPort(host, port) + "/mcp"
 }

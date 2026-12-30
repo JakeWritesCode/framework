@@ -13,7 +13,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"example.com/you/framework/identity"
@@ -25,7 +24,6 @@ import (
 type hostOptions struct {
 	Logger        *slog.Logger
 	Registry      *prometheus.Registry
-	Verifier      auth.TokenVerifier
 	HTTPListener  net.Listener
 	AdminListener net.Listener
 	ExtraRoutes   func(chi.Router)
@@ -44,6 +42,7 @@ type host struct {
 	adminAddr     string
 	mcpResource   string
 	auth          *identity.Service
+	tokens        *identity.AccessTokens
 	draining      atomic.Bool
 }
 
@@ -202,6 +201,7 @@ func (h *host) serve(ctx context.Context) error {
 
 	stopWorkers()
 	workers.Wait()
+	h.closeAccessTokens()
 	h.pool.Close()
 	h.logger.Info("server stopped")
 	return errors.Join(errs...)
@@ -232,6 +232,13 @@ func normalizeServeError(err error) error {
 	return err
 }
 
-func denyAllTokens(context.Context, string, *http.Request) (*auth.TokenInfo, error) {
-	return nil, auth.ErrInvalidToken
+func (h *host) closeAccessTokens() {
+	if h.tokens == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.tokens.Close(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		h.logger.Warn("access token verifier shutdown failed", "app", "identity", "error_class", "shutdown_failed")
+	}
 }

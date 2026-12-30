@@ -9,6 +9,7 @@ paths:
       summary: Read the authenticated user's profile
       security:
         - bearerAuth: []
+        - cookieAuth: []
       responses:
         '200':
           description: The authenticated user's profile
@@ -18,6 +19,8 @@ paths:
                 $ref: '#/components/schemas/Profile'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
@@ -27,6 +30,10 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: app_session
   schemas:
     Profile:
       type: object
@@ -58,6 +65,12 @@ components:
   responses:
     Unauthorized:
       description: Authentication is required or the credentials are invalid
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: The credentials do not grant access to this operation
       content:
         application/problem+json:
           schema:

@@ -102,6 +102,27 @@ func (s *Store) ActiveSession(ctx context.Context, userID string, sessionVersion
 	return active, nil
 }
 
+// ActiveAccount resolves only an unblocked binding linked to a local profile.
+func (s *Store) ActiveAccount(ctx context.Context, issuer, subject string) (identity.Account, error) {
+	var account identity.Account
+	err := s.pool.QueryRow(
+		ctx,
+		`SELECT user_id::text, session_version
+		 FROM identity_bindings
+		 WHERE issuer = $1 AND subject = $2
+		   AND user_id IS NOT NULL AND blocked_at IS NULL`,
+		issuer,
+		subject,
+	).Scan(&account.UserID, &account.SessionVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return identity.Account{}, identity.ErrAccountNotActive
+	}
+	if err != nil {
+		return identity.Account{}, fmt.Errorf("query active account: %w", err)
+	}
+	return account, nil
+}
+
 // DisableAccount blocks the binding and increments its session version once.
 func (s *Store) DisableAccount(ctx context.Context, userID string) error {
 	if _, err := s.pool.Exec(

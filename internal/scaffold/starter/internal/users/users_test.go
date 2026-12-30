@@ -18,7 +18,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
@@ -33,21 +32,24 @@ import (
 
 const (
 	testUserID        = "11111111-1111-4111-8111-111111111111"
-	testIssuer        = "https://issuer.example.test/oidc"
-	testMCPToken      = "test-mcp-token"
+	testAPIClient     = "test-api-client"
+	testMCPClient     = "test-mcp-client"
 	testAllowedOrigin = "https://chatgpt.com"
 )
 
 type fixture struct {
-	pool     *pgxpool.Pool
-	service  *domain.Service
-	schema   string
-	router   chi.Router
-	server   *httptest.Server
-	baseURL  string
-	actor    identity.Actor
-	provider *authtest.Provider
-	auth     *identity.Service
+	pool        *pgxpool.Pool
+	service     *domain.Service
+	schema      string
+	router      chi.Router
+	server      *httptest.Server
+	baseURL     string
+	actor       identity.Actor
+	provider    *authtest.Provider
+	auth        *identity.Service
+	tokens      *identity.AccessTokens
+	apiAudience string
+	mcpAudience string
 }
 
 func withUsers(t *testing.T, fn func(*fixture)) {
@@ -77,11 +79,39 @@ func withUsers(t *testing.T, fn func(*fixture)) {
 		if err != nil {
 			t.Fatalf("create identity service: %v", err)
 		}
-		app, err := New(db.Pool, Config{Credentials: authService.BrowserCredentials})
+		apiAudience := baseURL + "/v1"
+		mcpAudience := baseURL + "/mcp"
+		accessTokens, err := identity.NewAccessTokens(context.Background(), identity.AccessConfig{
+			Issuer: provider.Issuer,
+			API: identity.AccessAudience{
+				Audience:       apiAudience,
+				AllowedClients: []string{testAPIClient},
+			},
+			MCP: identity.AccessAudience{
+				Audience:       mcpAudience,
+				AllowedClients: []string{testMCPClient},
+			},
+		})
+		if err != nil {
+			t.Fatalf("create access token verifier: %v", err)
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = accessTokens.Close(ctx)
+		})
+		app, err := New(db.Pool, Config{
+			Credentials: identity.BrowserAndAPICredentials(
+				authService,
+				accessTokens,
+				identity.APIScopeProfileRead,
+			),
+		})
 		if err != nil {
 			t.Fatalf("create users app: %v", err)
 		}
 		authService.SetAccounts(app.Accounts())
+		accessTokens.SetAccounts(app.Accounts())
 
 		router := chi.NewRouter()
 		authService.Routes(router)
@@ -90,10 +120,10 @@ func withUsers(t *testing.T, fn func(*fixture)) {
 		mcpServer := mcp.NewServer(&mcp.Implementation{Name: "framework-test", Version: "0.0.1"}, nil)
 		app.RegisterTools(mcpServer)
 		err = identity.MountMCP(router, mcpServer, identity.MCPConfig{
-			Issuer:         testIssuer,
-			Resource:       baseURL + "/mcp",
+			Issuer:         provider.Issuer,
+			Resource:       mcpAudience,
 			AllowedOrigins: []string{testAllowedOrigin},
-			Verifier:       testMCPVerifier,
+			Verifier:       accessTokens.MCPTokenVerifier(),
 		})
 		if err != nil {
 			t.Fatalf("mount MCP: %v", err)
@@ -105,39 +135,30 @@ func withUsers(t *testing.T, fn func(*fixture)) {
 		t.Cleanup(server.Close)
 
 		fn(&fixture{
-			pool:     db.Pool,
-			service:  app.users,
-			schema:   db.Schema,
-			router:   router,
-			server:   server,
-			baseURL:  baseURL,
-			actor:    identity.Actor{UserID: testUserID},
-			provider: provider,
-			auth:     authService,
+			pool:        db.Pool,
+			service:     app.users,
+			schema:      db.Schema,
+			router:      router,
+			server:      server,
+			baseURL:     baseURL,
+			actor:       identity.Actor{UserID: testUserID},
+			provider:    provider,
+			auth:        authService,
+			tokens:      accessTokens,
+			apiAudience: apiAudience,
+			mcpAudience: mcpAudience,
 		})
 	})
-}
-
-func testMCPVerifier(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
-	if token != testMCPToken {
-		return nil, auth.ErrInvalidToken
-	}
-	return &auth.TokenInfo{
-		UserID:     testUserID,
-		Scopes:     []string{identity.MCPScopeProfileRead},
-		Expiration: time.Now().Add(time.Hour),
-	}, nil
 }
 
 func (f *fixture) Do(t *testing.T, method, path string, authenticated bool) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, nil)
-	var handler http.Handler = f.router
 	if authenticated {
-		handler = testActor(f.actor)(handler)
+		req.Header.Set("Authorization", "Bearer "+f.apiToken(t, f.actor.UserID, identity.APIScopeProfileRead))
 	}
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	f.router.ServeHTTP(rec, req)
 	return rec
 }
 
@@ -158,12 +179,26 @@ func (f *fixture) Exec(t *testing.T, query string) {
 	}
 }
 
-func testActor(actor identity.Actor) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			next.ServeHTTP(w, r.WithContext(identity.WithActor(r.Context(), actor)))
-		})
-	}
+func (f *fixture) apiToken(t *testing.T, subject string, scopes ...string) string {
+	t.Helper()
+	return f.provider.MintAccessToken(
+		subject,
+		testAPIClient,
+		f.apiAudience,
+		scopes,
+		time.Now().Add(time.Hour),
+	)
+}
+
+func (f *fixture) mcpToken(t *testing.T, subject string, scopes ...string) string {
+	t.Helper()
+	return f.provider.MintAccessToken(
+		subject,
+		testMCPClient,
+		f.mcpAudience,
+		scopes,
+		time.Now().Add(time.Hour),
+	)
 }
 
 func (f *fixture) SeedProfile(t *testing.T, actor identity.Actor, displayName string) {
@@ -175,6 +210,15 @@ func (f *fixture) SeedProfile(t *testing.T, actor identity.Actor, displayName st
 		displayName,
 	); err != nil {
 		t.Fatalf("seed profile: %v", err)
+	}
+	if _, err := f.pool.Exec(
+		context.Background(),
+		"INSERT INTO identity_bindings (issuer, subject, user_id) VALUES ($1, $2, $3::uuid)",
+		f.provider.Issuer,
+		actor.UserID,
+		actor.UserID,
+	); err != nil {
+		t.Fatalf("seed identity binding: %v", err)
 	}
 }
 
@@ -197,10 +241,16 @@ func (f *fixture) Me(ctx context.Context, actor identity.Actor) (domain.Profile,
 
 func (f *fixture) ConnectMCP(t *testing.T) *mcp.ClientSession {
 	t.Helper()
+	return f.ConnectMCPWithToken(t, f.mcpToken(t, f.actor.UserID, identity.MCPScopeProfileRead))
+}
+
+func (f *fixture) ConnectMCPWithToken(t *testing.T, token string) *mcp.ClientSession {
+	t.Helper()
 	transport := &mcp.StreamableClientTransport{
 		Endpoint: f.baseURL + "/mcp",
 		HTTPClient: &http.Client{
-			Transport: bearerTransport{base: http.DefaultTransport, token: testMCPToken},
+			Transport: bearerTransport{base: http.DefaultTransport, token: token},
+			Timeout:   5 * time.Second,
 		},
 		DisableStandaloneSSE: true,
 	}
@@ -345,6 +395,9 @@ func TestAnonymousGetMeStopsBeforeUseCase(t *testing.T) {
 
 func TestGetMeMissingProfileReturnsNotFoundProblem(t *testing.T) {
 	withUsers(t, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		f.Exec(t, "ALTER TABLE identity_bindings DROP CONSTRAINT identity_bindings_user_id_fkey")
+		f.Exec(t, "DELETE FROM profiles")
 		rec := f.GetMe(t)
 		wantProblem(t, rec, http.StatusNotFound, problem.TypeNotFound)
 		body := rec.Body.String()
@@ -368,6 +421,7 @@ func TestWrongMethodReturnsMethodNotAllowedProblem(t *testing.T) {
 
 func TestUnexpectedStoreErrorReturnsSafeInternalProblem(t *testing.T) {
 	withUsers(t, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
 		f.Exec(t, "ALTER TABLE profiles RENAME TO profiles_unavailable")
 
 		rec := f.GetMe(t)
@@ -561,8 +615,8 @@ func TestMCPMissingCredentialsChallengePointsToMetadata(t *testing.T) {
 		if metadata.Resource != f.baseURL+"/mcp" {
 			t.Fatalf("metadata resource = %q, want %q", metadata.Resource, f.baseURL+"/mcp")
 		}
-		if len(metadata.AuthorizationServers) != 1 || metadata.AuthorizationServers[0] != testIssuer {
-			t.Fatalf("metadata authorization servers = %v, want [%s]", metadata.AuthorizationServers, testIssuer)
+		if len(metadata.AuthorizationServers) != 1 || metadata.AuthorizationServers[0] != f.provider.Issuer {
+			t.Fatalf("metadata authorization servers = %v, want [%s]", metadata.AuthorizationServers, f.provider.Issuer)
 		}
 		if !contains(metadata.ScopesSupported, identity.MCPScopeProfileRead) ||
 			!contains(metadata.ScopesSupported, identity.MCPScopeOfflineAccess) {
@@ -590,7 +644,7 @@ func TestMCPDisallowedOriginIsRejected(t *testing.T) {
 		if err != nil {
 			t.Fatalf("build MCP request: %v", err)
 		}
-		req.Header.Set("Authorization", "Bearer "+testMCPToken)
+		req.Header.Set("Authorization", "Bearer "+f.mcpToken(t, f.actor.UserID, identity.MCPScopeProfileRead))
 		req.Header.Set("Origin", "https://evil.example")
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
@@ -619,6 +673,9 @@ func TestMCPDisallowedOriginIsRejected(t *testing.T) {
 
 func TestMCPDomainErrorReturnsSafeToolResult(t *testing.T) {
 	withUsers(t, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		f.Exec(t, "ALTER TABLE identity_bindings DROP CONSTRAINT identity_bindings_user_id_fkey")
+		f.Exec(t, "DELETE FROM profiles")
 		session := f.ConnectMCP(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -1205,4 +1262,433 @@ func wantProblemStatus(t *testing.T, resp *http.Response, status int) {
 	if contentType := resp.Header.Get("Content-Type"); contentType != problem.ContentType {
 		t.Fatalf("Content-Type = %q, want %q", contentType, problem.ContentType)
 	}
+}
+
+func apiProfileRequest(t *testing.T, f *fixture, token string, cookies []*http.Cookie) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, f.baseURL+"/v1/users/me", nil)
+	if err != nil {
+		t.Fatalf("build API profile request: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	addBrowserCookies(req, cookies)
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		t.Fatalf("API profile request: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read API profile response: %v", err)
+	}
+	return resp, body
+}
+
+func mcpRawRequest(t *testing.T, f *fixture, token string, cookies []*http.Cookie) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, f.baseURL+"/mcp", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("build raw MCP request: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	addBrowserCookies(req, cookies)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		t.Fatalf("raw MCP request: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read raw MCP response: %v", err)
+	}
+	return resp, body
+}
+
+func TestBrowserAPIAndMCPIdentifySamePerson(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+		login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = login.callbackResp.Body.Close()
+		}()
+
+		browserResp, browserBody := browserGetMe(t, f, login.finalCookies)
+		if browserResp.StatusCode != http.StatusOK {
+			t.Fatalf("browser profile status = %d: %s", browserResp.StatusCode, browserBody)
+		}
+		var browserProfile api.Profile
+		if err := json.Unmarshal(browserBody, &browserProfile); err != nil {
+			t.Fatalf("decode browser profile: %v", err)
+		}
+
+		apiToken := f.provider.MintAccessToken(
+			"ada-sub",
+			testAPIClient,
+			f.apiAudience,
+			[]string{identity.APIScopeProfileRead},
+			time.Now().Add(time.Hour),
+		)
+		apiResp, apiBody := apiProfileRequest(t, f, apiToken, nil)
+		if apiResp.StatusCode != http.StatusOK {
+			t.Fatalf("API profile status = %d: %s", apiResp.StatusCode, apiBody)
+		}
+		var apiProfile api.Profile
+		if err := json.Unmarshal(apiBody, &apiProfile); err != nil {
+			t.Fatalf("decode API profile: %v", err)
+		}
+
+		mcpToken := f.provider.MintAccessToken(
+			"ada-sub",
+			testMCPClient,
+			f.mcpAudience,
+			[]string{identity.MCPScopeProfileRead},
+			time.Now().Add(time.Hour),
+		)
+		session := f.ConnectMCPWithToken(t, mcpToken)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_my_profile"})
+		if err != nil {
+			t.Fatalf("call get_my_profile: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("get_my_profile returned tool error: %s", toolResultText(result))
+		}
+		toolProfile := decodeToolProfile(t, result)
+
+		if browserProfile.Id == "" {
+			t.Fatal("browser returned an empty profile ID")
+		}
+		if apiProfile.Id != browserProfile.Id || toolProfile.ID != browserProfile.Id {
+			t.Fatalf(
+				"profile IDs differ: browser=%q API=%q MCP=%q",
+				browserProfile.Id,
+				apiProfile.Id,
+				toolProfile.ID,
+			)
+		}
+		if apiProfile.Name == nil || *apiProfile.Name != "Ada Lovelace" || toolProfile.Name != "Ada Lovelace" {
+			t.Fatalf("profile names differ: API=%v MCP=%q", apiProfile.Name, toolProfile.Name)
+		}
+		var profiles, bindings int
+		if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM profiles").Scan(&profiles); err != nil {
+			t.Fatalf("count profiles: %v", err)
+		}
+		if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM identity_bindings").Scan(&bindings); err != nil {
+			t.Fatalf("count bindings: %v", err)
+		}
+		if profiles != 1 || bindings != 1 {
+			t.Fatalf("profiles=%d bindings=%d, want 1 and 1", profiles, bindings)
+		}
+	})
+}
+
+func TestAccessTokenRejectsInvalidAudienceClientScopeAndCredentials(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+		login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = login.callbackResp.Body.Close()
+		}()
+
+		now := time.Now()
+		expired := now.Add(-time.Minute)
+		validAPI := f.provider.MintAccessToken(
+			"ada-sub", testAPIClient, f.apiAudience,
+			[]string{identity.APIScopeProfileRead}, now.Add(time.Hour),
+		)
+		validMCP := f.provider.MintAccessToken(
+			"ada-sub", testMCPClient, f.mcpAudience,
+			[]string{identity.MCPScopeProfileRead}, now.Add(time.Hour),
+		)
+
+		swappedForAPI := f.provider.MintAccessToken(
+			"ada-sub", testMCPClient, f.mcpAudience,
+			[]string{identity.APIScopeProfileRead}, now.Add(time.Hour),
+		)
+		swappedForMCP := f.provider.MintAccessToken(
+			"ada-sub", testAPIClient, f.apiAudience,
+			[]string{identity.MCPScopeProfileRead}, now.Add(time.Hour),
+		)
+		expiredAPI := f.provider.MintAccessToken(
+			"ada-sub", testAPIClient, f.apiAudience,
+			[]string{identity.APIScopeProfileRead}, expired,
+		)
+		expiredMCP := f.provider.MintAccessToken(
+			"ada-sub", testMCPClient, f.mcpAudience,
+			[]string{identity.MCPScopeProfileRead}, expired,
+		)
+		wrongClientAPI := f.provider.MintAccessToken(
+			"ada-sub", "unapproved-client", f.apiAudience,
+			[]string{identity.APIScopeProfileRead}, now.Add(time.Hour),
+		)
+		wrongClientMCP := f.provider.MintAccessToken(
+			"ada-sub", "unapproved-client", f.mcpAudience,
+			[]string{identity.MCPScopeProfileRead}, now.Add(time.Hour),
+		)
+		wrongIssuer := f.provider.MintAccessTokenIssuer(
+			"https://evil.example.test/oidc",
+			"ada-sub", testAPIClient, f.apiAudience,
+			[]string{identity.APIScopeProfileRead}, now.Add(time.Hour),
+		)
+		insufficientAPI := f.provider.MintAccessToken(
+			"ada-sub", testAPIClient, f.apiAudience,
+			[]string{identity.APIScopeProfileWrite}, now.Add(time.Hour),
+		)
+		insufficientMCP := f.provider.MintAccessToken(
+			"ada-sub", testMCPClient, f.mcpAudience,
+			[]string{identity.APIScopeProfileWrite}, now.Add(time.Hour),
+		)
+		rawPAT := "logto_pat_not-a-jwt"
+		idTokenAPI := f.provider.MintIDToken("ada-sub", f.apiAudience)
+		idTokenMCP := f.provider.MintIDToken("ada-sub", f.mcpAudience)
+
+		t.Run("API rejects invalid tokens", func(t *testing.T) {
+			cases := []struct {
+				name     string
+				token    string
+				wantCode int
+			}{
+				{name: "swapped MCP audience", token: swappedForAPI, wantCode: http.StatusUnauthorized},
+				{name: "expired", token: expiredAPI, wantCode: http.StatusUnauthorized},
+				{name: "wrong issuer", token: wrongIssuer, wantCode: http.StatusUnauthorized},
+				{name: "wrong client", token: wrongClientAPI, wantCode: http.StatusUnauthorized},
+				{name: "insufficient scope", token: insufficientAPI, wantCode: http.StatusForbidden},
+				{name: "raw PAT", token: rawPAT, wantCode: http.StatusUnauthorized},
+				{name: "ID token", token: idTokenAPI, wantCode: http.StatusUnauthorized},
+				{name: "unknown subject", token: f.provider.MintAccessToken(
+					"ghost-sub", testAPIClient, f.apiAudience,
+					[]string{identity.APIScopeProfileRead}, now.Add(time.Hour),
+				), wantCode: http.StatusUnauthorized},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					resp, body := apiProfileRequest(t, f, tc.token, nil)
+					if resp.StatusCode != tc.wantCode {
+						t.Fatalf("status = %d, want %d: %s", resp.StatusCode, tc.wantCode, body)
+					}
+					if resp.Header.Get("Content-Type") != problem.ContentType {
+						t.Fatalf("Content-Type = %q, want %q", resp.Header.Get("Content-Type"), problem.ContentType)
+					}
+					if tc.wantCode == http.StatusForbidden {
+						if challenge := resp.Header.Get("WWW-Authenticate"); !strings.Contains(challenge, "insufficient_scope") {
+							t.Fatalf("WWW-Authenticate = %q, want insufficient_scope", challenge)
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("API rejects mixed cookies and bearer", func(t *testing.T) {
+			resp, body := apiProfileRequest(t, f, validAPI, login.finalCookies)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want %d: %s", resp.StatusCode, http.StatusUnauthorized, body)
+			}
+		})
+
+		t.Run("MCP rejects invalid tokens", func(t *testing.T) {
+			cases := []struct {
+				name     string
+				token    string
+				wantCode int
+			}{
+				{name: "swapped API audience", token: swappedForMCP, wantCode: http.StatusUnauthorized},
+				{name: "expired", token: expiredMCP, wantCode: http.StatusUnauthorized},
+				{name: "wrong issuer", token: f.provider.MintAccessTokenIssuer(
+					"https://evil.example.test/oidc",
+					"ada-sub", testMCPClient, f.mcpAudience,
+					[]string{identity.MCPScopeProfileRead}, now.Add(time.Hour),
+				), wantCode: http.StatusUnauthorized},
+				{name: "wrong client", token: wrongClientMCP, wantCode: http.StatusUnauthorized},
+				{name: "insufficient scope", token: insufficientMCP, wantCode: http.StatusForbidden},
+				{name: "raw PAT", token: rawPAT, wantCode: http.StatusUnauthorized},
+				{name: "ID token", token: idTokenMCP, wantCode: http.StatusUnauthorized},
+				{name: "unknown subject", token: f.provider.MintAccessToken(
+					"ghost-sub", testMCPClient, f.mcpAudience,
+					[]string{identity.MCPScopeProfileRead}, now.Add(time.Hour),
+				), wantCode: http.StatusUnauthorized},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					resp, body := mcpRawRequest(t, f, tc.token, nil)
+					if resp.StatusCode != tc.wantCode {
+						t.Fatalf("status = %d, want %d: %s", resp.StatusCode, tc.wantCode, body)
+					}
+					if tc.wantCode == http.StatusForbidden {
+						challenge := strings.Join(resp.Header.Values("WWW-Authenticate"), " ")
+						if !strings.Contains(challenge, "insufficient_scope") {
+							t.Fatalf("WWW-Authenticate = %q, want insufficient_scope", challenge)
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("MCP rejects mixed cookies and bearer", func(t *testing.T) {
+			resp, body := mcpRawRequest(t, f, validMCP, login.finalCookies)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want %d: %s", resp.StatusCode, http.StatusUnauthorized, body)
+			}
+		})
+
+		t.Run("valid tokens still work", func(t *testing.T) {
+			resp, body := apiProfileRequest(t, f, validAPI, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("API status = %d: %s", resp.StatusCode, body)
+			}
+			session := f.ConnectMCPWithToken(t, validMCP)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_my_profile"})
+			if err != nil {
+				t.Fatalf("call get_my_profile: %v", err)
+			}
+			if result.IsError {
+				t.Fatalf("get_my_profile returned tool error: %s", toolResultText(result))
+			}
+		})
+	})
+}
+
+func TestMachineCallerCannotUsePersonalEndpoints(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		machineUserID := "44444444-4444-4444-8444-444444444444"
+		if _, err := f.pool.Exec(
+			context.Background(),
+			"INSERT INTO profiles (id, display_name) VALUES ($1::uuid, 'Machine')",
+			machineUserID,
+		); err != nil {
+			t.Fatalf("seed machine profile: %v", err)
+		}
+		if _, err := f.pool.Exec(
+			context.Background(),
+			"INSERT INTO identity_bindings (issuer, subject, user_id) VALUES ($1, $2, $3::uuid)",
+			f.provider.Issuer,
+			testAPIClient,
+			machineUserID,
+		); err != nil {
+			t.Fatalf("seed machine binding: %v", err)
+		}
+		now := time.Now()
+		apiToken := f.provider.MintAccessToken(
+			testAPIClient, testAPIClient, f.apiAudience,
+			[]string{identity.APIScopeProfileRead}, now.Add(time.Hour),
+		)
+		mcpToken := f.provider.MintAccessToken(
+			testMCPClient, testMCPClient, f.mcpAudience,
+			[]string{identity.MCPScopeProfileRead}, now.Add(time.Hour),
+		)
+		apiResp, apiBody := apiProfileRequest(t, f, apiToken, nil)
+		if apiResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("API machine status = %d, want 401: %s", apiResp.StatusCode, apiBody)
+		}
+		mcpResp, mcpBody := mcpRawRequest(t, f, mcpToken, nil)
+		if mcpResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("MCP machine status = %d, want 401: %s", mcpResp.StatusCode, mcpBody)
+		}
+	})
+}
+
+func TestValidTokenCannotProvisionOrReviveUser(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+		login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = login.callbackResp.Body.Close()
+		}()
+		resp, body := browserGetMe(t, f, login.finalCookies)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("browser profile status = %d: %s", resp.StatusCode, body)
+		}
+		var profile api.Profile
+		if err := json.Unmarshal(body, &profile); err != nil {
+			t.Fatalf("decode profile: %v", err)
+		}
+		counts := func() (int, int) {
+			var profiles, bindings int
+			if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM profiles").Scan(&profiles); err != nil {
+				t.Fatalf("count profiles: %v", err)
+			}
+			if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM identity_bindings").Scan(&bindings); err != nil {
+				t.Fatalf("count bindings: %v", err)
+			}
+			return profiles, bindings
+		}
+		profilesBefore, bindingsBefore := counts()
+
+		ghost := f.provider.MintAccessToken(
+			"ghost-sub", testAPIClient, f.apiAudience,
+			[]string{identity.APIScopeProfileRead}, time.Now().Add(time.Hour),
+		)
+		apiResp, _ := apiProfileRequest(t, f, ghost, nil)
+		if apiResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("ghost API status = %d, want 401", apiResp.StatusCode)
+		}
+		ghostMCP := f.provider.MintAccessToken(
+			"ghost-sub", testMCPClient, f.mcpAudience,
+			[]string{identity.MCPScopeProfileRead}, time.Now().Add(time.Hour),
+		)
+		mcpResp, _ := mcpRawRequest(t, f, ghostMCP, nil)
+		if mcpResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("ghost MCP status = %d, want 401", mcpResp.StatusCode)
+		}
+		profilesAfterGhost, bindingsAfterGhost := counts()
+		if profilesAfterGhost != profilesBefore || bindingsAfterGhost != bindingsBefore {
+			t.Fatalf(
+				"token provisioned accounts: profiles %d->%d, bindings %d->%d",
+				profilesBefore,
+				profilesAfterGhost,
+				bindingsBefore,
+				bindingsAfterGhost,
+			)
+		}
+
+		actor := identity.Actor{UserID: profile.Id}
+		if err := f.service.DisableAccount(context.Background(), actor); err != nil {
+			t.Fatalf("disable account: %v", err)
+		}
+		blockedAPI := f.provider.MintAccessToken(
+			"ada-sub", testAPIClient, f.apiAudience,
+			[]string{identity.APIScopeProfileRead}, time.Now().Add(time.Hour),
+		)
+		apiResp, _ = apiProfileRequest(t, f, blockedAPI, nil)
+		if apiResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("blocked API status = %d, want 401", apiResp.StatusCode)
+		}
+		blockedMCP := f.provider.MintAccessToken(
+			"ada-sub", testMCPClient, f.mcpAudience,
+			[]string{identity.MCPScopeProfileRead}, time.Now().Add(time.Hour),
+		)
+		mcpResp, _ = mcpRawRequest(t, f, blockedMCP, nil)
+		if mcpResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("blocked MCP status = %d, want 401", mcpResp.StatusCode)
+		}
+		var blocked bool
+		if err := f.pool.QueryRow(
+			context.Background(),
+			"SELECT blocked_at IS NOT NULL FROM identity_bindings WHERE user_id = $1::uuid",
+			profile.Id,
+		).Scan(&blocked); err != nil {
+			t.Fatalf("read blocked status: %v", err)
+		}
+		if !blocked {
+			t.Fatal("token request revived the blocked account")
+		}
+		profilesAfterBlock, bindingsAfterBlock := counts()
+		if profilesAfterBlock != profilesBefore || bindingsAfterBlock != bindingsBefore {
+			t.Fatalf(
+				"blocked token changed account counts: profiles %d->%d, bindings %d->%d",
+				profilesBefore,
+				profilesAfterBlock,
+				bindingsBefore,
+				bindingsAfterBlock,
+			)
+		}
+	})
 }

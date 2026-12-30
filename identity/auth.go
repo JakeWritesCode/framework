@@ -34,6 +34,9 @@ const (
 // ErrAccountBlocked means the local account is disabled and cannot sign in.
 var ErrAccountBlocked = errors.New("identity: account blocked")
 
+// ErrAccountNotActive means a token has no active local account.
+var ErrAccountNotActive = errors.New("identity: account is not active")
+
 // ExternalIdentity is the verified provider identity used for local onboarding.
 type ExternalIdentity struct {
 	Issuer  string
@@ -52,6 +55,7 @@ type Account struct {
 type Accounts interface {
 	EnsureAccount(ctx context.Context, external ExternalIdentity) (Account, error)
 	ActiveSession(ctx context.Context, userID string, sessionVersion int64) (bool, error)
+	ActiveAccount(ctx context.Context, issuer, subject string) (Account, error)
 }
 
 // Config configures OIDC browser sign-in and the server-side session store.

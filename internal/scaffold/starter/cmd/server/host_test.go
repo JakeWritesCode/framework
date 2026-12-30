@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -31,8 +30,11 @@ import (
 
 const (
 	hostTestUserID      = "33333333-3333-4333-8333-333333333333"
-	hostTestMCPToken    = "mcp-secret-token"
-	hostTestIssuer      = "https://issuer.example.test/oidc"
+	hostTestSecretToken = "mcp-secret-token"
+	hostTestAPIClient   = "test-api-client"
+	hostTestMCPClient   = "test-mcp-client"
+	hostTestAPIAudience = "https://api.example.test/v1"
+	hostTestMCPResource = "https://mcp.example.test/mcp"
 	hostTestPoolName    = "test-pool"
 	hostTestServiceName = "garden-test"
 	hostTestVersion     = "test-version"
@@ -59,8 +61,7 @@ func startConcurrentHosts(t *testing.T, dsn string) context.CancelFunc {
 			defer wg.Done()
 			<-start
 			hosts[index], errs[index] = newHost(context.Background(), configs[index], hostOptions{
-				Logger:   hostTestLogger(&syncBuffer{}),
-				Verifier: hostTestVerifier,
+				Logger: hostTestLogger(&syncBuffer{}),
 			})
 		}(i)
 	}
@@ -138,16 +139,16 @@ func TestHostRecordsPanicDenialAndToolOutcomeWithoutSecrets(t *testing.T) {
 
 	var logs syncBuffer
 	logger := hostTestLogger(&logs)
-	cfg := hostTestConfig(t, dsn)
+	env := newHostTestEnv(t, dsn)
+	cfg := env.cfg
 	cfg.Log.JSON = true
 
 	var h *host
 	h, err := newHost(context.Background(), cfg, hostOptions{
-		Logger:   logger,
-		Verifier: hostTestVerifier,
+		Logger: logger,
 		ExtraRoutes: func(router chi.Router) {
 			router.Get("/panic", func(http.ResponseWriter, *http.Request) {
-				panic("boom " + hostTestMCPToken)
+				panic("boom " + hostTestSecretToken)
 			})
 		},
 	})
@@ -217,7 +218,33 @@ func TestHostRecordsPanicDenialAndToolOutcomeWithoutSecrets(t *testing.T) {
 		t.Fatal("denial response has no request ID header")
 	}
 
-	session := connectHostMCP(t, h.httpAddr)
+	if _, err := h.pool.Exec(
+		context.Background(),
+		"INSERT INTO profiles (id, display_name) VALUES ($1::uuid, 'Ada Lovelace')",
+		hostTestUserID,
+	); err != nil {
+		t.Fatalf("seed profile: %v", err)
+	}
+	if _, err := h.pool.Exec(
+		context.Background(),
+		"INSERT INTO identity_bindings (issuer, subject, user_id) VALUES ($1, $2, $3::uuid)",
+		env.provider.Issuer,
+		"host-user",
+		hostTestUserID,
+	); err != nil {
+		t.Fatalf("seed binding: %v", err)
+	}
+	if _, err := h.pool.Exec(context.Background(), "ALTER TABLE profiles RENAME TO profiles_unavailable"); err != nil {
+		t.Fatalf("disable profile table: %v", err)
+	}
+	token := env.provider.MintAccessToken(
+		"host-user",
+		hostTestMCPClient,
+		cfg.MCP.Resource,
+		[]string{identity.MCPScopeProfileRead},
+		time.Now().Add(time.Hour),
+	)
+	session := connectHostMCP(t, h.httpAddr, token)
 	toolResult, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "get_my_profile"})
 	if err != nil {
 		t.Fatalf("call get_my_profile: %v", err)
@@ -356,7 +383,7 @@ func TestHostRecordsPanicDenialAndToolOutcomeWithoutSecrets(t *testing.T) {
 
 func TestUnknownPathsHaveBoundedLabels(t *testing.T) {
 	dsn := newTestDatabase(t)
-	h, cancel, _ := startHost(t, dsn, hostOptions{Logger: hostTestLogger(&syncBuffer{}), Verifier: hostTestVerifier})
+	h, cancel, _ := startHost(t, dsn, hostOptions{Logger: hostTestLogger(&syncBuffer{})})
 	defer cancel()
 
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -399,7 +426,7 @@ func TestUnknownPathsHaveBoundedLabels(t *testing.T) {
 
 func TestMetricsAbsentFromPublicIngress(t *testing.T) {
 	dsn := newTestDatabase(t)
-	h, cancel, _ := startHost(t, dsn, hostOptions{Logger: hostTestLogger(&syncBuffer{}), Verifier: hostTestVerifier})
+	h, cancel, _ := startHost(t, dsn, hostOptions{Logger: hostTestLogger(&syncBuffer{})})
 	defer cancel()
 
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -432,7 +459,7 @@ func TestMetricsAbsentFromPublicIngress(t *testing.T) {
 
 func TestServingNeverMigrates(t *testing.T) {
 	dsn := newTestDatabase(t)
-	h, cancel, _ := startHost(t, dsn, hostOptions{Logger: hostTestLogger(&syncBuffer{}), Verifier: hostTestVerifier})
+	h, cancel, _ := startHost(t, dsn, hostOptions{Logger: hostTestLogger(&syncBuffer{})})
 	defer cancel()
 
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -464,8 +491,7 @@ func TestShutdownDrainsWorkBeforeClosingPool(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	opts := hostOptions{
-		Logger:   hostTestLogger(&syncBuffer{}),
-		Verifier: hostTestVerifier,
+		Logger: hostTestLogger(&syncBuffer{}),
 		ExtraRoutes: func(router chi.Router) {
 			router.Get("/slow", func(w http.ResponseWriter, r *http.Request) {
 				close(started)
@@ -554,7 +580,11 @@ func TestServeCommandStartsHealthAndStops(t *testing.T) {
 		"DATABASE_URL":             dsn,
 		"HTTP_ADDR":                freeAddr(t),
 		"ADMIN_ADDR":               freeAddr(t),
-		"MCP_ISSUER":               hostTestIssuer,
+		"API_AUDIENCE":             hostTestAPIAudience,
+		"API_ALLOWED_CLIENTS":      hostTestAPIClient,
+		"MCP_ISSUER":               provider.Issuer,
+		"MCP_RESOURCE":             hostTestMCPResource,
+		"MCP_ALLOWED_CLIENTS":      hostTestMCPClient,
 		"LOG_LEVEL":                "error",
 		"AUTH_ISSUER":              provider.Issuer,
 		"AUTH_CLIENT_ID":           provider.ClientID,
@@ -621,35 +651,54 @@ func startHost(t *testing.T, dsn string, opts hostOptions) (*host, context.Cance
 	return h, cancel, done
 }
 
+type hostTestEnv struct {
+	cfg      config.Config
+	provider *authtest.Provider
+}
+
 func hostTestConfig(t *testing.T, dsn string) config.Config {
+	t.Helper()
+	return newHostTestEnv(t, dsn).cfg
+}
+
+func newHostTestEnv(t *testing.T, dsn string) hostTestEnv {
 	t.Helper()
 	provider := authtest.New("test-web-client", "test-web-secret")
 	t.Cleanup(provider.Close)
-	return config.Config{
-		Database: postgres.Config{URL: dsn, Name: hostTestPoolName},
-		HTTP:     config.HTTPConfig{Addr: "127.0.0.1:0", ShutdownTimeout: 2 * time.Second},
-		Admin:    config.AdminConfig{Addr: "127.0.0.1:0"},
-		MCP: config.MCPConfig{
-			Issuer:         hostTestIssuer,
-			AllowedOrigins: []string{"https://chatgpt.com"},
-		},
-		Auth: config.AuthConfig{
-			Issuer:                 provider.Issuer,
-			ClientID:               provider.ClientID,
-			ClientSecret:           provider.ClientSecret,
-			RedirectURL:            "http://127.0.0.1/auth/callback",
-			LogoutRedirectURL:      "http://127.0.0.1/",
-			Scopes:                 []string{"openid", "profile"},
-			SessionTTL:             time.Hour,
-			CookieSecure:           false,
-			SessionCleanupInterval: time.Minute,
-		},
-		Log: telemetry.LoggerConfig{
-			Level:       slog.LevelDebug,
-			JSON:        true,
-			Service:     hostTestServiceName,
-			Version:     hostTestVersion,
-			Environment: hostTestEnvironment,
+	return hostTestEnv{
+		provider: provider,
+		cfg: config.Config{
+			Database: postgres.Config{URL: dsn, Name: hostTestPoolName},
+			HTTP:     config.HTTPConfig{Addr: "127.0.0.1:0", ShutdownTimeout: 2 * time.Second},
+			Admin:    config.AdminConfig{Addr: "127.0.0.1:0"},
+			API: config.APIConfig{
+				Audience:       hostTestAPIAudience,
+				AllowedClients: []string{hostTestAPIClient},
+			},
+			MCP: config.MCPConfig{
+				Issuer:         provider.Issuer,
+				Resource:       hostTestMCPResource,
+				AllowedOrigins: []string{"https://chatgpt.com"},
+				AllowedClients: []string{hostTestMCPClient},
+			},
+			Auth: config.AuthConfig{
+				Issuer:                 provider.Issuer,
+				ClientID:               provider.ClientID,
+				ClientSecret:           provider.ClientSecret,
+				RedirectURL:            "http://127.0.0.1/auth/callback",
+				LogoutRedirectURL:      "http://127.0.0.1/",
+				Scopes:                 []string{"openid", "profile"},
+				SessionTTL:             time.Hour,
+				CookieSecure:           false,
+				SessionCleanupInterval: time.Minute,
+			},
+			Log: telemetry.LoggerConfig{
+				Level:       slog.LevelDebug,
+				JSON:        true,
+				Service:     hostTestServiceName,
+				Version:     hostTestVersion,
+				Environment: hostTestEnvironment,
+			},
 		},
 	}
 }
@@ -665,23 +714,12 @@ func hostTestLogger(buf *syncBuffer) *slog.Logger {
 	})
 }
 
-func hostTestVerifier(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
-	if token != hostTestMCPToken {
-		return nil, auth.ErrInvalidToken
-	}
-	return &auth.TokenInfo{
-		UserID:     hostTestUserID,
-		Scopes:     []string{identity.MCPScopeProfileRead},
-		Expiration: time.Now().Add(time.Hour),
-	}, nil
-}
-
-func connectHostMCP(t *testing.T, httpAddr string) *mcp.ClientSession {
+func connectHostMCP(t *testing.T, httpAddr, token string) *mcp.ClientSession {
 	t.Helper()
 	transport := &mcp.StreamableClientTransport{
 		Endpoint: "http://" + httpAddr + "/mcp",
 		HTTPClient: &http.Client{
-			Transport: bearerRoundTripper{base: http.DefaultTransport, token: hostTestMCPToken},
+			Transport: bearerRoundTripper{base: http.DefaultTransport, token: token},
 			Timeout:   5 * time.Second,
 		},
 		DisableStandaloneSSE: true,
@@ -911,8 +949,7 @@ func TestHostCleansExpiredSessions(t *testing.T) {
 	cfg := hostTestConfig(t, dsn)
 	cfg.Auth.SessionCleanupInterval = 20 * time.Millisecond
 	h, err := newHost(context.Background(), cfg, hostOptions{
-		Logger:   hostTestLogger(&syncBuffer{}),
-		Verifier: hostTestVerifier,
+		Logger: hostTestLogger(&syncBuffer{}),
 	})
 	if err != nil {
 		t.Fatalf("create host: %v", err)
