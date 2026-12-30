@@ -26,11 +26,13 @@ type ProfileReader interface {
 // Service implements the users use cases.
 type Service struct {
 	profiles ProfileReader
+	accounts AccountRepository
+	policy   OnboardingPolicy
 }
 
 // New creates a users domain service.
-func New(profiles ProfileReader) *Service {
-	return &Service{profiles: profiles}
+func New(profiles ProfileReader, accounts AccountRepository, policy OnboardingPolicy) *Service {
+	return &Service{profiles: profiles, accounts: accounts, policy: policy}
 }
 
 // Me returns the profile belonging to the authenticated actor.

@@ -20,12 +20,13 @@ import (
 
 // HTTP implements the users strict server interface.
 type HTTP struct {
-	users     *domain.Service
-	validator func(http.Handler) http.Handler
+	users       *domain.Service
+	validator   func(http.Handler) http.Handler
+	credentials func(http.Handler) http.Handler
 }
 
 // New creates the users HTTP ingress.
-func New(users *domain.Service) (*HTTP, error) {
+func New(users *domain.Service, credentials func(http.Handler) http.Handler) (*HTTP, error) {
 	if users == nil {
 		return nil, errors.New("users ingress: nil domain service")
 	}
@@ -33,7 +34,7 @@ func New(users *domain.Service) (*HTTP, error) {
 	if err != nil {
 		return nil, fmt.Errorf("users ingress: load OpenAPI spec: %w", err)
 	}
-	h := &HTTP{users: users}
+	h := &HTTP{users: users, credentials: credentials}
 	h.validator = nethttpmiddleware.OapiRequestValidatorWithOptions(spec, &nethttpmiddleware.Options{
 		Options: openapi3filter.Options{
 			AuthenticationFunc: func(ctx context.Context, _ *openapi3filter.AuthenticationInput) error {
@@ -63,7 +64,11 @@ func (h *HTTP) Routes(router chi.Router) {
 		RequestErrorHandlerFunc:  h.writeBadRequest,
 		ResponseErrorHandlerFunc: h.writeError,
 	})
-	scoped := router.With(trackResponse, h.validator)
+	credentials := h.credentials
+	if credentials == nil {
+		credentials = func(next http.Handler) http.Handler { return next }
+	}
+	scoped := router.With(credentials, trackResponse, h.validator)
 	api.HandlerWithOptions(strict, api.ChiServerOptions{
 		BaseRouter:       scoped,
 		ErrorHandlerFunc: h.writeBadRequest,

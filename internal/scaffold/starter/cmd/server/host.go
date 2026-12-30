@@ -14,13 +14,10 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/auth"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
-	"example.com/you/framework/internal/scaffold/starter/internal/users"
 	"example.com/you/framework/postgres"
 	"example.com/you/framework/telemetry"
 )
@@ -46,6 +43,7 @@ type host struct {
 	httpAddr      string
 	adminAddr     string
 	mcpResource   string
+	auth          *identity.Service
 	draining      atomic.Bool
 }
 
@@ -54,66 +52,36 @@ func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, e
 	if logger == nil {
 		logger = telemetry.NewLogger(cfg.Log)
 	}
-	registry := opts.Registry
-	if registry == nil {
-		var err error
-		registry, err = telemetry.NewRegistry()
-		if err != nil {
-			return nil, fmt.Errorf("create metrics registry: %w", err)
-		}
+	registry, err := hostRegistry(opts)
+	if err != nil {
+		return nil, fmt.Errorf("create metrics registry: %w", err)
 	}
+
+	var cleanups []func()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			for i := len(cleanups) - 1; i >= 0; i-- {
+				cleanups[i]()
+			}
+		}
+	}()
 
 	pool, err := postgres.Open(ctx, cfg.Database)
 	if err != nil {
 		return nil, err
 	}
-	success := false
-	defer func() {
-		if !success {
-			pool.Close()
-		}
-	}()
+	cleanups = append(cleanups, pool.Close)
 
-	httpListener := opts.HTTPListener
-	if httpListener == nil {
-		httpListener, err = net.Listen("tcp", cfg.HTTP.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("listen public HTTP %s: %w", cfg.HTTP.Addr, err)
-		}
-	}
-	defer func() {
-		if !success {
-			_ = httpListener.Close()
-		}
-	}()
-
-	adminListener := opts.AdminListener
-	if adminListener == nil {
-		adminListener, err = net.Listen("tcp", cfg.Admin.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("listen admin HTTP %s: %w", cfg.Admin.Addr, err)
-		}
-	}
-	defer func() {
-		if !success {
-			_ = adminListener.Close()
-		}
-	}()
-
-	httpMetrics, err := telemetry.NewHTTPMetrics(registry)
+	httpListener, adminListener, closeListeners, err := openHostListeners(cfg, opts)
 	if err != nil {
-		return nil, fmt.Errorf("register HTTP metrics: %w", err)
+		return nil, err
 	}
-	mcpMetrics, err := telemetry.NewMCPMetrics(registry)
+	cleanups = append(cleanups, closeListeners)
+
+	metrics, err := registerHostMetrics(registry, pool, cfg.Database.Name)
 	if err != nil {
-		return nil, fmt.Errorf("register MCP metrics: %w", err)
-	}
-	poolName := cfg.Database.Name
-	if poolName == "" {
-		poolName = "default"
-	}
-	if err := registry.Register(telemetry.NewPoolCollector(pool, poolName)); err != nil {
-		return nil, fmt.Errorf("register pool metrics: %w", err)
+		return nil, err
 	}
 
 	h := &host{
@@ -126,64 +94,13 @@ func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, e
 		httpAddr:      httpListener.Addr().String(),
 		adminAddr:     adminListener.Addr().String(),
 	}
-
-	usersApp, err := users.New(pool, users.Config{})
+	router, err := h.buildRouter(ctx, opts, metrics.mcp)
 	if err != nil {
-		return nil, fmt.Errorf("create users app: %w", err)
+		return nil, err
 	}
+	h.configureServers(router, metrics.http)
 
-	router := chi.NewRouter()
-	router.Get("/healthz", h.health)
-	router.Get("/readyz", h.ready)
-	usersApp.Routes(router)
-
-	mcpServer := mcp.NewServer(&mcp.Implementation{
-		Name:    cfg.Log.Service,
-		Version: cfg.Log.Version,
-	}, nil)
-	usersApp.RegisterTools(mcpServer)
-	mcpServer.AddReceivingMiddleware(mcpMetrics.Middleware(logger.With("app", "mcp")))
-
-	resource := cfg.MCP.Resource
-	if resource == "" {
-		resource = resourceFromListener(httpListener)
-	}
-	verifier := opts.Verifier
-	if verifier == nil {
-		verifier = denyAllTokens
-	}
-	if err := identity.MountMCP(router, mcpServer, identity.MCPConfig{
-		Issuer:         cfg.MCP.Issuer,
-		Resource:       resource,
-		AllowedOrigins: cfg.MCP.AllowedOrigins,
-		Verifier:       verifier,
-	}); err != nil {
-		return nil, fmt.Errorf("mount MCP: %w", err)
-	}
-	h.mcpResource = resource
-
-	if opts.ExtraRoutes != nil {
-		opts.ExtraRoutes(router)
-	}
-
-	var publicHandler http.Handler = router
-	publicHandler = telemetry.Recover(publicHandler)
-	publicHandler = telemetry.LogRequests(logger.With("app", "http"), httpMetrics, publicHandler)
-	publicHandler = telemetry.RequestID(publicHandler)
-
-	adminMux := http.NewServeMux()
-	adminMux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
-
-	h.httpServer = &http.Server{
-		Handler:           publicHandler,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-	h.adminServer = &http.Server{
-		Handler:           adminMux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	success = true
+	cleanup = false
 	return h, nil
 }
 
@@ -213,6 +130,16 @@ func (h *host) ready(w http.ResponseWriter, r *http.Request) {
 
 func (h *host) serve(ctx context.Context) error {
 	h.logger.Info("server starting", "http_addr", h.httpAddr, "admin_addr", h.adminAddr)
+
+	workerCtx, stopWorkers := context.WithCancel(context.Background())
+	var workers sync.WaitGroup
+	if interval := h.cfg.Auth.SessionCleanupInterval; interval > 0 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			h.runSessionCleanup(workerCtx, interval)
+		}()
+	}
 
 	type serveResult struct {
 		name string
@@ -273,9 +200,29 @@ func (h *host) serve(ctx context.Context) error {
 		}
 	}
 
+	stopWorkers()
+	workers.Wait()
 	h.pool.Close()
 	h.logger.Info("server stopped")
 	return errors.Join(errs...)
+}
+
+func (h *host) runSessionCleanup(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cleanupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, err := h.auth.CleanupExpiredSessions(cleanupCtx)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				h.logger.Warn("session cleanup failed", "app", "identity", "error_class", "cleanup_failed")
+			}
+		}
+	}
 }
 
 func normalizeServeError(err error) error {
@@ -283,17 +230,6 @@ func normalizeServeError(err error) error {
 		return nil
 	}
 	return err
-}
-
-func resourceFromListener(listener net.Listener) string {
-	host, port, err := net.SplitHostPort(listener.Addr().String())
-	if err != nil {
-		return "http://" + listener.Addr().String() + "/mcp"
-	}
-	if host == "" || host == "::" || host == "0.0.0.0" {
-		host = "127.0.0.1"
-	}
-	return "http://" + net.JoinHostPort(host, port) + "/mcp"
 }
 
 func denyAllTokens(context.Context, string, *http.Request) (*auth.TokenInfo, error) {

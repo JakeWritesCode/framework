@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -21,6 +24,7 @@ import (
 
 	"example.com/you/framework/apptest"
 	"example.com/you/framework/identity"
+	"example.com/you/framework/identity/authtest"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress/api"
@@ -35,13 +39,15 @@ const (
 )
 
 type fixture struct {
-	pool    *pgxpool.Pool
-	service *domain.Service
-	schema  string
-	router  chi.Router
-	server  *httptest.Server
-	baseURL string
-	actor   identity.Actor
+	pool     *pgxpool.Pool
+	service  *domain.Service
+	schema   string
+	router   chi.Router
+	server   *httptest.Server
+	baseURL  string
+	actor    identity.Actor
+	provider *authtest.Provider
+	auth     *identity.Service
 }
 
 func withUsers(t *testing.T, fn func(*fixture)) {
@@ -56,11 +62,29 @@ func withUsers(t *testing.T, fn func(*fixture)) {
 			}
 		}()
 
-		app, err := New(db.Pool, Config{})
+		provider := authtest.New("web-client", "web-secret")
+		t.Cleanup(provider.Close)
+		authService, err := identity.New(context.Background(), db.Pool, identity.Config{
+			Issuer:            provider.Issuer,
+			ClientID:          provider.ClientID,
+			ClientSecret:      provider.ClientSecret,
+			RedirectURL:       baseURL + identity.AuthCallbackPath,
+			LogoutRedirectURL: baseURL + "/",
+			Scopes:            []string{"openid", "profile"},
+			SessionTTL:        time.Hour,
+			CookieSecure:      false,
+		})
+		if err != nil {
+			t.Fatalf("create identity service: %v", err)
+		}
+		app, err := New(db.Pool, Config{Credentials: authService.BrowserCredentials})
 		if err != nil {
 			t.Fatalf("create users app: %v", err)
 		}
+		authService.SetAccounts(app.Accounts())
+
 		router := chi.NewRouter()
+		authService.Routes(router)
 		app.Routes(router)
 
 		mcpServer := mcp.NewServer(&mcp.Implementation{Name: "framework-test", Version: "0.0.1"}, nil)
@@ -81,13 +105,15 @@ func withUsers(t *testing.T, fn func(*fixture)) {
 		t.Cleanup(server.Close)
 
 		fn(&fixture{
-			pool:    db.Pool,
-			service: app.users,
-			schema:  db.Schema,
-			router:  router,
-			server:  server,
-			baseURL: baseURL,
-			actor:   identity.Actor{UserID: testUserID},
+			pool:     db.Pool,
+			service:  app.users,
+			schema:   db.Schema,
+			router:   router,
+			server:   server,
+			baseURL:  baseURL,
+			actor:    identity.Actor{UserID: testUserID},
+			provider: provider,
+			auth:     authService,
 		})
 	})
 }
@@ -681,5 +707,502 @@ func assertSchemasRemoved(t *testing.T, schemas []string) {
 		if exists {
 			t.Errorf("schema %s still exists after cleanup", schema)
 		}
+	}
+}
+
+type browserLogin struct {
+	initialCookies []*http.Cookie
+	finalCookies   []*http.Cookie
+	callbackURL    string
+	callbackResp   *http.Response
+}
+
+func startBrowserLogin(f *fixture, subject, returnTo string) ([]*http.Cookie, string, error) {
+	loginURL := f.baseURL + identity.AuthLoginPath
+	if returnTo != "" {
+		loginURL += "?return=" + url.QueryEscape(returnTo)
+	}
+	resp, err := noRedirectClient.Get(loginURL)
+	if err != nil {
+		return nil, "", err
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		return nil, "", fmt.Errorf("login status %d: %s", resp.StatusCode, body)
+	}
+	cookies := resp.Cookies()
+	authURL, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		return nil, "", err
+	}
+	query := authURL.Query()
+	query.Set("login_hint", subject)
+	authURL.RawQuery = query.Encode()
+
+	authResp, err := noRedirectClient.Get(authURL.String())
+	if err != nil {
+		return cookies, "", err
+	}
+	authBody, _ := io.ReadAll(authResp.Body)
+	_ = authResp.Body.Close()
+	if authResp.StatusCode != http.StatusFound {
+		return cookies, "", fmt.Errorf("authorize status %d: %s", authResp.StatusCode, authBody)
+	}
+	return cookies, authResp.Header.Get("Location"), nil
+}
+
+func completeBrowserLogin(f *fixture, cookies []*http.Cookie, callbackURL string) ([]*http.Cookie, *http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, callbackURL, nil)
+	if err != nil {
+		return cookies, nil, err
+	}
+	addBrowserCookies(req, cookies)
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		return cookies, nil, err
+	}
+	merged := mergeBrowserCookies(cookies, resp.Cookies())
+	return merged, resp, nil
+}
+
+func loginBrowser(t *testing.T, f *fixture, subject, returnTo string) browserLogin {
+	t.Helper()
+	initial, callbackURL, err := startBrowserLogin(f, subject, returnTo)
+	if err != nil {
+		t.Fatalf("start browser login: %v", err)
+	}
+	final, resp, err := completeBrowserLogin(f, initial, callbackURL)
+	if err != nil {
+		t.Fatalf("complete browser login: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("callback status = %d, want %d", resp.StatusCode, http.StatusSeeOther)
+	}
+	return browserLogin{
+		initialCookies: initial,
+		finalCookies:   final,
+		callbackURL:    callbackURL,
+		callbackResp:   resp,
+	}
+}
+
+func addBrowserCookies(req *http.Request, cookies []*http.Cookie) {
+	for _, cookie := range cookies {
+		if cookie == nil || cookie.Name == "" || cookie.Value == "" {
+			continue
+		}
+		req.AddCookie(&http.Cookie{Name: cookie.Name, Value: cookie.Value})
+	}
+}
+
+func mergeBrowserCookies(current, updates []*http.Cookie) []*http.Cookie {
+	byName := make(map[string]*http.Cookie, len(current)+len(updates))
+	order := make([]string, 0, len(current)+len(updates))
+	add := func(c *http.Cookie) {
+		if c.Name == "" {
+			return
+		}
+		if _, exists := byName[c.Name]; !exists {
+			order = append(order, c.Name)
+		}
+		if c.MaxAge < 0 || c.Value == "" {
+			delete(byName, c.Name)
+			return
+		}
+		copyCookie := *c
+		byName[c.Name] = &copyCookie
+	}
+	for _, c := range current {
+		add(c)
+	}
+	for _, c := range updates {
+		add(c)
+	}
+	result := make([]*http.Cookie, 0, len(byName))
+	for _, name := range order {
+		if c := byName[name]; c != nil {
+			result = append(result, c)
+		}
+	}
+	return result
+}
+
+func browserGetMe(t *testing.T, f *fixture, cookies []*http.Cookie) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, f.baseURL+"/v1/users/me", nil)
+	if err != nil {
+		t.Fatalf("build profile request: %v", err)
+	}
+	addBrowserCookies(req, cookies)
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		t.Fatalf("profile request: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read profile response: %v", err)
+	}
+	return resp, body
+}
+
+func browserLogout(f *fixture, cookies []*http.Cookie, origin string) (*http.Response, []*http.Cookie, error) {
+	req, err := http.NewRequest(http.MethodPost, f.baseURL+identity.AuthLogoutPath, nil)
+	if err != nil {
+		return nil, cookies, err
+	}
+	addBrowserCookies(req, cookies)
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		return nil, cookies, err
+	}
+	merged := mergeBrowserCookies(cookies, resp.Cookies())
+	return resp, merged, nil
+}
+
+var noRedirectClient = &http.Client{
+	Timeout: 5 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+func TestBrowserLoginCreatesProfileAndCookieReadsIt(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{
+			Subject: "ada-sub",
+			Email:   "ada@example.test",
+			Name:    "Ada Lovelace",
+		})
+		login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = login.callbackResp.Body.Close()
+		}()
+		if location := login.callbackResp.Header.Get("Location"); location != "/v1/users/me" {
+			t.Fatalf("callback redirect = %q, want /v1/users/me", location)
+		}
+		findSessionCookie := func() *http.Cookie {
+			for _, c := range login.callbackResp.Cookies() {
+				if c.Name == identity.SessionCookieName {
+					return c
+				}
+			}
+			return nil
+		}
+		sessionCookie := findSessionCookie()
+		if sessionCookie == nil {
+			t.Fatal("callback did not set session cookie")
+		}
+		if !sessionCookie.HttpOnly || sessionCookie.SameSite != http.SameSiteLaxMode {
+			t.Fatalf("session cookie attributes = %+v", sessionCookie)
+		}
+		if sessionCookie.Value == "" {
+			t.Fatal("session cookie value is empty")
+		}
+
+		resp, body := browserGetMe(t, f, login.finalCookies)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("profile status = %d, want %d: %s", resp.StatusCode, http.StatusOK, body)
+		}
+		var profile api.Profile
+		if err := json.Unmarshal(body, &profile); err != nil {
+			t.Fatalf("decode profile: %v", err)
+		}
+		if profile.Id == "" || profile.Name == nil || *profile.Name != "Ada Lovelace" {
+			t.Fatalf("profile = %+v", profile)
+		}
+		var profiles, bindings int
+		if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM profiles").Scan(&profiles); err != nil {
+			t.Fatalf("count profiles: %v", err)
+		}
+		if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM identity_bindings").Scan(&bindings); err != nil {
+			t.Fatalf("count bindings: %v", err)
+		}
+		if profiles != 1 || bindings != 1 {
+			t.Fatalf("profiles=%d bindings=%d, want 1 and 1", profiles, bindings)
+		}
+	})
+}
+
+func TestConcurrentFirstLoginsProduceOneProfile(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+
+		type loginStart struct {
+			cookies     []*http.Cookie
+			callbackURL string
+		}
+		starts := make([]loginStart, 2)
+		for i := range starts {
+			cookies, callbackURL, err := startBrowserLogin(f, "ada-sub", "/v1/users/me")
+			if err != nil {
+				t.Fatalf("start login %d: %v", i, err)
+			}
+			starts[i] = loginStart{cookies: cookies, callbackURL: callbackURL}
+		}
+
+		start := make(chan struct{})
+		results := make([][]*http.Cookie, len(starts))
+		errs := make([]error, len(starts))
+		var wg sync.WaitGroup
+		for i := range starts {
+			wg.Add(1)
+			go func(index int) {
+				defer wg.Done()
+				<-start
+				cookies, resp, err := completeBrowserLogin(f, starts[index].cookies, starts[index].callbackURL)
+				if err == nil {
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusSeeOther {
+						err = fmt.Errorf("callback status %d", resp.StatusCode)
+					}
+				}
+				results[index] = cookies
+				errs[index] = err
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("callback %d: %v", i, err)
+			}
+		}
+
+		var ids []string
+		for i, cookies := range results {
+			resp, body := browserGetMe(t, f, cookies)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("profile %d status = %d: %s", i, resp.StatusCode, body)
+			}
+			var profile api.Profile
+			if err := json.Unmarshal(body, &profile); err != nil {
+				t.Fatalf("decode profile %d: %v", i, err)
+			}
+			ids = append(ids, profile.Id)
+		}
+		if ids[0] != ids[1] {
+			t.Fatalf("concurrent logins produced IDs %q and %q", ids[0], ids[1])
+		}
+		var profiles, bindings int
+		if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM profiles").Scan(&profiles); err != nil {
+			t.Fatalf("count profiles: %v", err)
+		}
+		if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM identity_bindings").Scan(&bindings); err != nil {
+			t.Fatalf("count bindings: %v", err)
+		}
+		if profiles != 1 || bindings != 1 {
+			t.Fatalf("profiles=%d bindings=%d, want 1 and 1", profiles, bindings)
+		}
+	})
+}
+
+func TestBrowserLoginRejectsWrongStateNonceAndReplay(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+
+		t.Run("wrong state", func(t *testing.T) {
+			cookies, callbackURL, err := startBrowserLogin(f, "ada-sub", "/v1/users/me")
+			if err != nil {
+				t.Fatalf("start login: %v", err)
+			}
+			parsed, err := url.Parse(callbackURL)
+			if err != nil {
+				t.Fatalf("parse callback: %v", err)
+			}
+			q := parsed.Query()
+			q.Set("state", "wrong-state")
+			parsed.RawQuery = q.Encode()
+			merged, resp, err := completeBrowserLogin(f, cookies, parsed.String())
+			if err != nil {
+				t.Fatalf("callback: %v", err)
+			}
+			defer func() {
+				_ = resp.Body.Close()
+			}()
+			wantProblemStatus(t, resp, http.StatusBadRequest)
+			profileResp, _ := browserGetMe(t, f, merged)
+			if profileResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("profile after wrong state = %d, want 401", profileResp.StatusCode)
+			}
+		})
+
+		t.Run("wrong nonce", func(t *testing.T) {
+			cookies, callbackURL, err := startBrowserLogin(f, "ada-sub", "/v1/users/me")
+			if err != nil {
+				t.Fatalf("start login: %v", err)
+			}
+			f.provider.SetNonceOverride("wrong-nonce")
+			merged, resp, err := completeBrowserLogin(f, cookies, callbackURL)
+			f.provider.SetNonceOverride("")
+			if err != nil {
+				t.Fatalf("callback: %v", err)
+			}
+			defer func() {
+				_ = resp.Body.Close()
+			}()
+			wantProblemStatus(t, resp, http.StatusBadRequest)
+			profileResp, _ := browserGetMe(t, f, merged)
+			if profileResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("profile after wrong nonce = %d, want 401", profileResp.StatusCode)
+			}
+		})
+
+		t.Run("replayed callback", func(t *testing.T) {
+			initial, callbackURL, err := startBrowserLogin(f, "ada-sub", "/v1/users/me")
+			if err != nil {
+				t.Fatalf("start login: %v", err)
+			}
+			final, resp, err := completeBrowserLogin(f, initial, callbackURL)
+			if err != nil {
+				t.Fatalf("callback: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusSeeOther {
+				t.Fatalf("first callback status = %d, want 303", resp.StatusCode)
+			}
+
+			for _, replayCookies := range [][]*http.Cookie{initial, final} {
+				merged, replayResp, err := completeBrowserLogin(f, replayCookies, callbackURL)
+				if err != nil {
+					t.Fatalf("replay callback: %v", err)
+				}
+				_ = merged
+				wantProblemStatus(t, replayResp, http.StatusBadRequest)
+				_ = replayResp.Body.Close()
+			}
+			profileResp, _ := browserGetMe(t, f, final)
+			if profileResp.StatusCode != http.StatusOK {
+				t.Fatalf("profile after replay attempt = %d, want 200", profileResp.StatusCode)
+			}
+		})
+	})
+}
+
+func TestLogoutRevokesSessionAndRejectsCrossOrigin(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+		login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = login.callbackResp.Body.Close()
+		}()
+
+		crossResp, crossCookies, err := browserLogout(f, login.finalCookies, "https://evil.example")
+		if err != nil {
+			t.Fatalf("cross-origin logout: %v", err)
+		}
+		wantProblemStatus(t, crossResp, http.StatusForbidden)
+		_ = crossResp.Body.Close()
+		profileResp, _ := browserGetMe(t, f, crossCookies)
+		if profileResp.StatusCode != http.StatusOK {
+			t.Fatalf("profile after rejected logout = %d, want 200", profileResp.StatusCode)
+		}
+
+		logoutResp, _, err := browserLogout(f, login.finalCookies, f.baseURL)
+		if err != nil {
+			t.Fatalf("logout: %v", err)
+		}
+		_ = logoutResp.Body.Close()
+		if logoutResp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("logout status = %d, want %d", logoutResp.StatusCode, http.StatusSeeOther)
+		}
+		if location := logoutResp.Header.Get("Location"); !strings.HasPrefix(location, f.provider.Server.URL+"/logout") {
+			t.Fatalf("logout redirect = %q, want provider logout endpoint", location)
+		}
+		profileResp, _ = browserGetMe(t, f, login.finalCookies)
+		if profileResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("profile after logout = %d, want 401", profileResp.StatusCode)
+		}
+	})
+}
+
+func TestDisableThenReactivateInvalidatesBothBrowserSessions(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+		loginOne := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = loginOne.callbackResp.Body.Close()
+		}()
+		loginTwo := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = loginTwo.callbackResp.Body.Close()
+		}()
+
+		resp, body := browserGetMe(t, f, loginOne.finalCookies)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("first profile status = %d: %s", resp.StatusCode, body)
+		}
+		var profile api.Profile
+		if err := json.Unmarshal(body, &profile); err != nil {
+			t.Fatalf("decode profile: %v", err)
+		}
+		actor := identity.Actor{UserID: profile.Id}
+		if err := f.service.DisableAccount(context.Background(), actor); err != nil {
+			t.Fatalf("disable account: %v", err)
+		}
+
+		blockedCookies, blockedCallbackURL, err := startBrowserLogin(f, "ada-sub", "/v1/users/me")
+		if err != nil {
+			t.Fatalf("start blocked login: %v", err)
+		}
+		_, blockedResp, err := completeBrowserLogin(f, blockedCookies, blockedCallbackURL)
+		if err != nil {
+			t.Fatalf("blocked callback: %v", err)
+		}
+		wantProblemStatus(t, blockedResp, http.StatusForbidden)
+		_ = blockedResp.Body.Close()
+
+		if err := f.service.ReactivateAccount(context.Background(), actor); err != nil {
+			t.Fatalf("reactivate account: %v", err)
+		}
+		for i, cookies := range [][]*http.Cookie{loginOne.finalCookies, loginTwo.finalCookies} {
+			oldResp, _ := browserGetMe(t, f, cookies)
+			if oldResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("old session %d after reactivation = %d, want 401", i, oldResp.StatusCode)
+			}
+		}
+
+		fresh := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+		defer func() {
+			_ = fresh.callbackResp.Body.Close()
+		}()
+		freshResp, freshBody := browserGetMe(t, f, fresh.finalCookies)
+		if freshResp.StatusCode != http.StatusOK {
+			t.Fatalf("fresh profile status = %d: %s", freshResp.StatusCode, freshBody)
+		}
+		var freshProfile api.Profile
+		if err := json.Unmarshal(freshBody, &freshProfile); err != nil {
+			t.Fatalf("decode fresh profile: %v", err)
+		}
+		if freshProfile.Id != profile.Id {
+			t.Fatalf("fresh login ID = %q, want %q", freshProfile.Id, profile.Id)
+		}
+		var version int64
+		if err := f.pool.QueryRow(
+			context.Background(),
+			"SELECT session_version FROM identity_bindings WHERE user_id = $1::uuid",
+			profile.Id,
+		).Scan(&version); err != nil {
+			t.Fatalf("read session version: %v", err)
+		}
+		if version != 1 {
+			t.Fatalf("session version = %d, want 1", version)
+		}
+	})
+}
+
+func wantProblemStatus(t *testing.T, resp *http.Response, status int) {
+	t.Helper()
+	if resp.StatusCode != status {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want %d: %s", resp.StatusCode, status, body)
+	}
+	if contentType := resp.Header.Get("Content-Type"); contentType != problem.ContentType {
+		t.Fatalf("Content-Type = %q, want %q", contentType, problem.ContentType)
 	}
 }

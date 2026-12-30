@@ -4,18 +4,22 @@ package users
 import (
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/store"
 )
 
 // Config configures the users application.
-type Config struct{}
+type Config struct {
+	Credentials func(http.Handler) http.Handler
+}
 
 // App assembles the users store, domain and ingress.
 type App struct {
@@ -24,13 +28,13 @@ type App struct {
 }
 
 // New assembles the users application over the host pool.
-func New(pool *pgxpool.Pool, _ Config) (*App, error) {
+func New(pool *pgxpool.Pool, cfg Config) (*App, error) {
 	if pool == nil {
 		return nil, errors.New("users: nil pool")
 	}
 	repo := store.New(pool)
-	service := domain.New(repo)
-	handlers, err := ingress.New(service)
+	service := domain.New(repo, repo, domain.NewPolicy())
+	handlers, err := ingress.New(service, cfg.Credentials)
 	if err != nil {
 		return nil, fmt.Errorf("users: %w", err)
 	}
@@ -45,4 +49,9 @@ func (a *App) Routes(router chi.Router) {
 // RegisterTools registers the users tools on the host's shared MCP server.
 func (a *App) RegisterTools(server *mcp.Server) {
 	a.handlers.RegisterTools(server)
+}
+
+// Accounts returns the local account policy for identity onboarding and sessions.
+func (a *App) Accounts() identity.Accounts {
+	return a.users
 }

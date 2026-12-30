@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ type Config struct {
 	HTTP     HTTPConfig
 	Admin    AdminConfig
 	MCP      MCPConfig
+	Auth     AuthConfig
 	Log      telemetry.LoggerConfig
 }
 
@@ -37,6 +39,19 @@ type MCPConfig struct {
 	Issuer         string
 	Resource       string
 	AllowedOrigins []string
+}
+
+// AuthConfig configures OIDC browser sign-in and sessions.
+type AuthConfig struct {
+	Issuer                 string
+	ClientID               string
+	ClientSecret           string
+	RedirectURL            string
+	LogoutRedirectURL      string
+	Scopes                 []string
+	SessionTTL             time.Duration
+	CookieSecure           bool
+	SessionCleanupInterval time.Duration
 }
 
 // Load reads configuration through getenv.
@@ -63,15 +78,31 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("config: LOG_FORMAT must be text or json, got %q", format)
 	}
 
-	shutdownTimeout := 10 * time.Second
-	if raw := strings.TrimSpace(getenv("SHUTDOWN_TIMEOUT")); raw != "" {
-		shutdownTimeout, err = time.ParseDuration(raw)
+	shutdownTimeout, err := parsePositiveDuration(getenv, "SHUTDOWN_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	sessionTTL, err := parsePositiveDuration(getenv, "AUTH_SESSION_TTL", 12*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	sessionCleanupInterval, err := parseDuration(getenv, "AUTH_SESSION_CLEANUP_INTERVAL", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	if sessionCleanupInterval < 0 {
+		return Config{}, errors.New("config: AUTH_SESSION_CLEANUP_INTERVAL must not be negative")
+	}
+	cookieSecure := true
+	if raw := strings.TrimSpace(getenv("AUTH_COOKIE_SECURE")); raw != "" {
+		cookieSecure, err = strconv.ParseBool(raw)
 		if err != nil {
-			return Config{}, fmt.Errorf("config: parse SHUTDOWN_TIMEOUT: %w", err)
+			return Config{}, fmt.Errorf("config: parse AUTH_COOKIE_SECURE: %w", err)
 		}
-		if shutdownTimeout <= 0 {
-			return Config{}, errors.New("config: SHUTDOWN_TIMEOUT must be positive")
-		}
+	}
+	scopes := splitCSV(getenv("AUTH_SCOPES"))
+	if len(scopes) == 0 {
+		scopes = []string{"openid", "profile"}
 	}
 
 	return Config{
@@ -91,6 +122,17 @@ func Load(getenv func(string) string) (Config, error) {
 			Resource:       strings.TrimSpace(getenv("MCP_RESOURCE")),
 			AllowedOrigins: splitCSV(getenv("MCP_ALLOWED_ORIGINS")),
 		},
+		Auth: AuthConfig{
+			Issuer:                 strings.TrimSpace(getenv("AUTH_ISSUER")),
+			ClientID:               strings.TrimSpace(getenv("AUTH_CLIENT_ID")),
+			ClientSecret:           strings.TrimSpace(getenv("AUTH_CLIENT_SECRET")),
+			RedirectURL:            strings.TrimSpace(getenv("AUTH_REDIRECT_URL")),
+			LogoutRedirectURL:      strings.TrimSpace(getenv("AUTH_LOGOUT_REDIRECT_URL")),
+			Scopes:                 scopes,
+			SessionTTL:             sessionTTL,
+			CookieSecure:           cookieSecure,
+			SessionCleanupInterval: sessionCleanupInterval,
+		},
 		Log: telemetry.LoggerConfig{
 			Level:       level,
 			JSON:        jsonLogs,
@@ -99,6 +141,29 @@ func Load(getenv func(string) string) (Config, error) {
 			Environment: environment,
 		},
 	}, nil
+}
+
+func parsePositiveDuration(getenv func(string) string, key string, fallback time.Duration) (time.Duration, error) {
+	duration, err := parseDuration(getenv, key, fallback)
+	if err != nil {
+		return 0, err
+	}
+	if duration <= 0 {
+		return 0, fmt.Errorf("config: %s must be positive", key)
+	}
+	return duration, nil
+}
+
+func parseDuration(getenv func(string) string, key string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	duration, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("config: parse %s: %w", key, err)
+	}
+	return duration, nil
 }
 
 func valueOr(getenv func(string) string, key, fallback string) string {

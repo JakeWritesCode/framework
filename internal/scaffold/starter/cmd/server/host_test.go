@@ -21,6 +21,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 
 	"example.com/you/framework/identity"
+	"example.com/you/framework/identity/authtest"
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
 	"example.com/you/framework/postgres"
@@ -48,15 +49,16 @@ func startConcurrentHosts(t *testing.T, dsn string) context.CancelFunc {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	start := make(chan struct{})
-	hosts := make([]*host, 2)
-	errs := make([]error, 2)
+	configs := []config.Config{hostTestConfig(t, dsn), hostTestConfig(t, dsn)}
+	hosts := make([]*host, len(configs))
+	errs := make([]error, len(configs))
 	var wg sync.WaitGroup
 	for i := range hosts {
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()
 			<-start
-			hosts[index], errs[index] = newHost(context.Background(), hostTestConfig(dsn), hostOptions{
+			hosts[index], errs[index] = newHost(context.Background(), configs[index], hostOptions{
 				Logger:   hostTestLogger(&syncBuffer{}),
 				Verifier: hostTestVerifier,
 			})
@@ -136,7 +138,7 @@ func TestHostRecordsPanicDenialAndToolOutcomeWithoutSecrets(t *testing.T) {
 
 	var logs syncBuffer
 	logger := hostTestLogger(&logs)
-	cfg := hostTestConfig(dsn)
+	cfg := hostTestConfig(t, dsn)
 	cfg.Log.JSON = true
 
 	var h *host
@@ -479,7 +481,7 @@ func TestShutdownDrainsWorkBeforeClosingPool(t *testing.T) {
 		},
 	}
 	var err error
-	h, err = newHost(context.Background(), hostTestConfig(dsn), opts)
+	h, err = newHost(context.Background(), hostTestConfig(t, dsn), opts)
 	if err != nil {
 		t.Fatalf("create host: %v", err)
 	}
@@ -546,12 +548,20 @@ func TestShutdownDrainsWorkBeforeClosingPool(t *testing.T) {
 
 func TestServeCommandStartsHealthAndStops(t *testing.T) {
 	dsn := newTestDatabase(t)
+	provider := authtest.New("test-web-client", "test-web-secret")
+	t.Cleanup(provider.Close)
 	env := map[string]string{
-		"DATABASE_URL": dsn,
-		"HTTP_ADDR":    freeAddr(t),
-		"ADMIN_ADDR":   freeAddr(t),
-		"MCP_ISSUER":   hostTestIssuer,
-		"LOG_LEVEL":    "error",
+		"DATABASE_URL":             dsn,
+		"HTTP_ADDR":                freeAddr(t),
+		"ADMIN_ADDR":               freeAddr(t),
+		"MCP_ISSUER":               hostTestIssuer,
+		"LOG_LEVEL":                "error",
+		"AUTH_ISSUER":              provider.Issuer,
+		"AUTH_CLIENT_ID":           provider.ClientID,
+		"AUTH_CLIENT_SECRET":       provider.ClientSecret,
+		"AUTH_REDIRECT_URL":        "http://127.0.0.1/auth/callback",
+		"AUTH_LOGOUT_REDIRECT_URL": "http://127.0.0.1/",
+		"AUTH_COOKIE_SECURE":       "false",
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -588,7 +598,7 @@ func TestServeCommandStartsHealthAndStops(t *testing.T) {
 
 func startHost(t *testing.T, dsn string, opts hostOptions) (*host, context.CancelFunc, <-chan error) {
 	t.Helper()
-	h, err := newHost(context.Background(), hostTestConfig(dsn), opts)
+	h, err := newHost(context.Background(), hostTestConfig(t, dsn), opts)
 	if err != nil {
 		t.Fatalf("create host: %v", err)
 	}
@@ -611,7 +621,10 @@ func startHost(t *testing.T, dsn string, opts hostOptions) (*host, context.Cance
 	return h, cancel, done
 }
 
-func hostTestConfig(dsn string) config.Config {
+func hostTestConfig(t *testing.T, dsn string) config.Config {
+	t.Helper()
+	provider := authtest.New("test-web-client", "test-web-secret")
+	t.Cleanup(provider.Close)
 	return config.Config{
 		Database: postgres.Config{URL: dsn, Name: hostTestPoolName},
 		HTTP:     config.HTTPConfig{Addr: "127.0.0.1:0", ShutdownTimeout: 2 * time.Second},
@@ -619,6 +632,17 @@ func hostTestConfig(dsn string) config.Config {
 		MCP: config.MCPConfig{
 			Issuer:         hostTestIssuer,
 			AllowedOrigins: []string{"https://chatgpt.com"},
+		},
+		Auth: config.AuthConfig{
+			Issuer:                 provider.Issuer,
+			ClientID:               provider.ClientID,
+			ClientSecret:           provider.ClientSecret,
+			RedirectURL:            "http://127.0.0.1/auth/callback",
+			LogoutRedirectURL:      "http://127.0.0.1/",
+			Scopes:                 []string{"openid", "profile"},
+			SessionTTL:             time.Hour,
+			CookieSecure:           false,
+			SessionCleanupInterval: time.Minute,
 		},
 		Log: telemetry.LoggerConfig{
 			Level:       slog.LevelDebug,
@@ -879,4 +903,71 @@ func freeAddr(t *testing.T) string {
 		t.Fatalf("close probe listener: %v", err)
 	}
 	return addr
+}
+
+func TestHostCleansExpiredSessions(t *testing.T) {
+	dsn := newTestDatabase(t)
+	applyMigrations(t, dsn)
+	cfg := hostTestConfig(t, dsn)
+	cfg.Auth.SessionCleanupInterval = 20 * time.Millisecond
+	h, err := newHost(context.Background(), cfg, hostOptions{
+		Logger:   hostTestLogger(&syncBuffer{}),
+		Verifier: hostTestVerifier,
+	})
+	if err != nil {
+		t.Fatalf("create host: %v", err)
+	}
+	now := time.Now()
+	if _, err := h.pool.Exec(
+		context.Background(),
+		"INSERT INTO sessions (token, data, expiry) VALUES ($1, $2, $3), ($4, $5, $6)",
+		"expired", []byte("expired"), now.Add(-time.Minute),
+		"active", []byte("active"), now.Add(time.Hour),
+	); err != nil {
+		t.Fatalf("seed sessions: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- h.serve(ctx)
+	}()
+	stopped := false
+	t.Cleanup(func() {
+		cancel()
+		if stopped {
+			return
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("serve: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("host did not stop")
+		}
+	})
+
+	waitFor(t, "expired session cleanup", func() bool {
+		var expired int
+		err := h.pool.QueryRow(context.Background(), "SELECT count(*) FROM sessions WHERE token = 'expired'").Scan(&expired)
+		return err == nil && expired == 0
+	})
+	var active int
+	if err := h.pool.QueryRow(context.Background(), "SELECT count(*) FROM sessions WHERE token = 'active'").Scan(&active); err != nil {
+		t.Fatalf("count active sessions: %v", err)
+	}
+	if active != 1 {
+		t.Fatalf("active sessions = %d, want 1", active)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		stopped = true
+		if err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("host did not stop")
+	}
 }
