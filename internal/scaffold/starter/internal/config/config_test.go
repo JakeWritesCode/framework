@@ -85,3 +85,24 @@ func TestLoadServerSettingsValidation(t *testing.T) {
 		t.Fatal("zero AUTH_HTTP_TIMEOUT accepted")
 	}
 }
+
+func TestLoadParsesRabbitExpectedBindings(t *testing.T) {
+	env := map[string]string{
+		"DATABASE_URL":             "postgres://garden:garden@127.0.0.1:5432/garden?sslmode=disable",
+		"RABBIT_EXPECTED_BINDINGS": "progress.users.deleted:users.deleted.v1|users.deleted.v2,other.queue:other.event",
+	}
+	cfg, err := Load(func(key string) string { return env[key] })
+	if err != nil {
+		t.Fatalf("Load error = %v", err)
+	}
+	if len(cfg.Rabbit.ExpectedBindings) != 2 {
+		t.Fatalf("bindings = %+v, want 2", cfg.Rabbit.ExpectedBindings)
+	}
+	if cfg.Rabbit.ExpectedBindings[0].Queue != "progress.users.deleted" || len(cfg.Rabbit.ExpectedBindings[0].RoutingKeys) != 2 {
+		t.Fatalf("first binding = %+v", cfg.Rabbit.ExpectedBindings[0])
+	}
+	env["RABBIT_EXPECTED_BINDINGS"] = "malformed-binding"
+	if _, err := Load(func(key string) string { return env[key] }); err == nil || !strings.Contains(err.Error(), "RABBIT_EXPECTED_BINDINGS") {
+		t.Fatalf("malformed bindings error = %v", err)
+	}
+}

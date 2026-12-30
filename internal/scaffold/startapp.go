@@ -88,7 +88,7 @@ func StartApp(ctx context.Context, dir, name string) (StartAppResult, error) {
 	}
 	migrationTarget := fmt.Sprintf("internal/db/migrations/%0*d_%s.sql", width, next, name)
 	files[migrationTarget] = migrationSource
-	if err := ensureMigrationPackage(root, info.Module.Path, files); err != nil {
+	if err := applyMigrationPackage(root, info.Module.Path, files, int64(next), nil); err != nil {
 		return result, err
 	}
 	if err := preflight(root, files); err != nil {
@@ -125,6 +125,9 @@ func validateAppName(name string) error {
 	}
 	if name == "main" {
 		return errors.New(`framework startapp: "main" is not an importable package name`)
+	}
+	if name == "vendor" || name == "internal" || name == "testdata" {
+		return fmt.Errorf("framework startapp: %q is a reserved Go directory name", name)
 	}
 	for index := 0; index < len(name); index++ {
 		ch := name[index]
@@ -182,51 +185,28 @@ func appTemplateMigrationSource() string {
 	return ""
 }
 
-func ensureMigrationPackage(root, modulePath string, files map[string][]byte) error {
-	migrationPackage := filepath.Join(root, "internal", "db", "migrations", "migrations.go")
-	info, err := os.Lstat(migrationPackage)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		rendered, renderErr := renderStarter(modulePath)
-		if renderErr != nil {
-			return renderErr
-		}
-		data, ok := rendered["internal/db/migrations/migrations.go"]
-		if !ok {
-			return errors.New("framework startapp: starter migration helper is missing")
-		}
-		files["internal/db/migrations/migrations.go"] = data
-	case err != nil:
-		return fmt.Errorf("framework startapp: inspect migrations.go: %w", err)
-	case !info.Mode().IsRegular():
-		return errors.New("framework startapp: internal/db/migrations/migrations.go is not a regular file")
-	}
-	return nil
-}
-
 func startAppWiring(modulePath, name, migrationTarget string) string {
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "Added %s app in internal/%s.\n\n", name, name)
 	builder.WriteString("Migration added:\n")
 	builder.WriteString("  " + migrationTarget + "\n")
 	builder.WriteString("\nHost wiring changes (hand-written host files were left untouched):\n")
-	builder.WriteString("\nImports:\n")
-	builder.WriteString("  \"example.com/you/framework/identity\"\n")
-	builder.WriteString("  \"" + modulePath + "/internal/db/migrations\"\n")
+	builder.WriteString("\nImports in cmd/server/host_setup.go:\n")
 	builder.WriteString("  \"" + modulePath + "/internal/" + name + "\"\n")
-	builder.WriteString("\nDatabase and readiness:\n")
-	builder.WriteString("  migrations.Up(ctx, pool)\n")
-	builder.WriteString("  migrations.Ready(ctx, pool)\n")
-	builder.WriteString("\nApp construction and registration:\n")
-	fmt.Fprintf(&builder, "  %sApp, err := %s.New(pool, %s.Config{\n", name, name, name)
+	builder.WriteString("\nConstruction in buildRouter, after usersApp accounts are wired:\n")
+	fmt.Fprintf(&builder, "  %sApp, err := %s.New(h.pool, %s.Config{\n", name, name, name)
 	builder.WriteString("      Credentials: identity.BrowserAndAPICredentials(services.Browser, services.Access),\n")
 	builder.WriteString("  })\n")
 	builder.WriteString("  if err != nil {\n")
-	builder.WriteString("      return err\n")
+	builder.WriteString("      return nil, fmt.Errorf(\"create " + name + " app: %w\", err)\n")
 	builder.WriteString("  }\n")
+	fmt.Fprintf(&builder, "\nHTTP in buildRouter, after usersApp.Routes(router):\n")
 	fmt.Fprintf(&builder, "  %sApp.Routes(router)\n", name)
+	builder.WriteString("\nMCP in buildRouter, after usersApp.RegisterTools(mcpServer):\n")
 	fmt.Fprintf(&builder, "  %sApp.RegisterTools(mcpServer)\n", name)
-	builder.WriteString("\nIf this app adds tables required for readiness, update the migration readiness checks.\n")
-	builder.WriteString("See the framework guide docs/guides/adding-a-field.md for adding a field, regenerating bindings and testing it.\n")
+	builder.WriteString("\nMigrations and readiness:\n")
+	builder.WriteString("  cmd/server migrate runs migrations.Up(ctx, pool); /readyz checks migrations.Ready(ctx, pool).\n")
+	builder.WriteString("  Update project migration readiness requirements if this app adds required tables.\n")
+	builder.WriteString("\nSee the framework guide docs/guides/adding-a-field.md for adding a field, regenerating bindings and testing it.\n")
 	return builder.String()
 }

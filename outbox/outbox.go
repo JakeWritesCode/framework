@@ -14,6 +14,27 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// ErrTransient marks a publish failure as a transport or broker outage.
+// The relay keeps transient failures pending with capped backoff and does not
+// consume the event's terminal attempt budget.
+var ErrTransient = errors.New("outbox: transient publish failure")
+
+// Transient wraps a publish failure as retryable without exhausting attempts.
+func Transient(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrTransient) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrTransient, err)
+}
+
+// IsTransient reports whether err is a transient transport failure.
+func IsTransient(err error) bool {
+	return errors.Is(err, ErrTransient)
+}
+
 // Mode controls how new outbox rows are persisted.
 type Mode string
 
@@ -99,6 +120,9 @@ func Normalize(cfg Config) (Config, error) {
 	}
 	if cfg.PublishTimeout == 0 {
 		cfg.PublishTimeout = defaultPublishTimeout
+	}
+	if cfg.LeaseDuration <= cfg.PublishTimeout {
+		return Config{}, errors.New("outbox: lease duration must be longer than publish timeout")
 	}
 	if cfg.BaseBackoff == 0 {
 		cfg.BaseBackoff = defaultBaseBackoff

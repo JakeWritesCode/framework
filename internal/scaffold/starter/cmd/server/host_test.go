@@ -1224,9 +1224,12 @@ func TestHostPublishesOutboxThroughRabbitToProgressConsumer(t *testing.T) {
 
 	cfg := hostTestConfig(t, dsn)
 	cfg.Rabbit = config.RabbitConfig{
-		URL:            rabbitURL,
-		Exchange:       exchange,
-		ExpectedQueues: []string{queue},
+		URL:      rabbitURL,
+		Exchange: exchange,
+		ExpectedBindings: []rabbit.Binding{{
+			Queue:       queue,
+			RoutingKeys: []string{events.UserDeletedV1Type},
+		}},
 	}
 	cfg.Outbox.RelayInterval = 10 * time.Millisecond
 	h, err := newHost(context.Background(), cfg, hostOptions{
@@ -1301,5 +1304,54 @@ func TestHostPublishesOutboxThroughRabbitToProgressConsumer(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("host did not stop")
+	}
+}
+
+func TestHostStartsAndStopsWhileRabbitIsUnavailable(t *testing.T) {
+	dsn := newTestDatabase(t)
+	applyMigrations(t, dsn)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve unavailable Rabbit port: %v", err)
+	}
+	unavailableAddr := listener.Addr().String()
+	_ = listener.Close()
+	cfg := hostTestConfig(t, dsn)
+	cfg.Rabbit.URL = "amqp://guest:guest@" + unavailableAddr + "/"
+	cfg.Rabbit.Exchange = "host.unavailable.events"
+	cfg.Outbox.RelayInterval = 10 * time.Millisecond
+	cfg.Outbox.BaseBackoff = 5 * time.Millisecond
+	cfg.Outbox.MaxBackoff = 20 * time.Millisecond
+	h, err := newHost(context.Background(), cfg, hostOptions{Logger: hostTestLogger(&syncBuffer{})})
+	if err != nil {
+		t.Fatalf("newHost should start while RabbitMQ is unavailable: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- h.serve(ctx) }()
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		resp, err := client.Get("http://" + h.httpAddr + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("host health endpoint did not start while RabbitMQ was unavailable: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("host shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("host did not stop within bounded shutdown while RabbitMQ was unavailable")
 	}
 }

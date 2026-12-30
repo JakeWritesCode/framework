@@ -3,6 +3,7 @@ package ingress
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 
@@ -50,7 +51,19 @@ func (h *HTTP) writeProblem(w http.ResponseWriter, r *http.Request, p problem.Pr
 	problem.Write(w, p)
 }
 
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func (h *HTTP) writeValidationError(w http.ResponseWriter, r *http.Request, status int, err error) {
+	if isTimeoutError(err) {
+		h.writeProblem(w, r, problem.New(http.StatusGatewayTimeout, "The request timed out."))
+		return
+	}
 	var maxBytesErr *http.MaxBytesError
 	if errors.As(err, &maxBytesErr) {
 		h.writeProblem(w, r, problem.New(http.StatusRequestEntityTooLarge, "The request body is too large."))
@@ -88,16 +101,16 @@ func (h *HTTP) writeValidationError(w http.ResponseWriter, r *http.Request, stat
 }
 
 func (h *HTTP) writeBadRequest(w http.ResponseWriter, r *http.Request, err error) {
+	if isTimeoutError(err) {
+		h.writeProblem(w, r, problem.New(http.StatusGatewayTimeout, "The request timed out."))
+		return
+	}
 	var maxBytesErr *http.MaxBytesError
 	if errors.As(err, &maxBytesErr) {
 		h.writeProblem(w, r, problem.New(http.StatusRequestEntityTooLarge, "The request body is too large."))
 		return
 	}
 	h.writeProblem(w, r, problem.New(http.StatusBadRequest, "The request is invalid."))
-}
-
-func (h *HTTP) writeNotFound(w http.ResponseWriter, r *http.Request) {
-	h.writeProblem(w, r, problem.New(http.StatusNotFound, "The requested resource was not found."))
 }
 
 func trackResponse(next http.Handler) http.Handler {

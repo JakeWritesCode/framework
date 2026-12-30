@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -16,6 +17,7 @@ import (
 	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
 	"example.com/you/framework/internal/scaffold/starter/internal/users"
+	"example.com/you/framework/problem"
 	"example.com/you/framework/telemetry"
 )
 
@@ -133,13 +135,21 @@ func (h *host) buildRouter(ctx context.Context, opts hostOptions, mcpMetrics *te
 	services.Access.SetAccounts(usersApp.Accounts())
 
 	router := chi.NewRouter()
+	router.NotFound(hostNotFound)
+	router.MethodNotAllowed(hostMethodNotAllowed(router))
 	router.Get("/", h.landing)
 	router.Get("/healthz", h.health)
 	router.Get("/readyz", h.ready)
 	services.Browser.Routes(router)
 	usersApp.Routes(router)
 
-	if err := h.mountMCP(router, usersApp, mcpMetrics); err != nil {
+	mcpServer := mcp.NewServer(&mcp.Implementation{
+		Name:    h.cfg.Log.Service,
+		Version: h.cfg.Log.Version,
+	}, nil)
+	usersApp.RegisterTools(mcpServer)
+	mcpServer.AddReceivingMiddleware(mcpMetrics.Middleware(h.logger.With("app", "mcp")))
+	if err := h.mountMCP(router, mcpServer); err != nil {
 		return nil, err
 	}
 	if opts.ExtraRoutes != nil {
@@ -165,16 +175,8 @@ func accessConfig(cfg config.Config) identity.AccessConfig {
 
 func (h *host) mountMCP(
 	router chi.Router,
-	usersApp *users.App,
-	mcpMetrics *telemetry.MCPMetrics,
+	mcpServer *mcp.Server,
 ) error {
-	mcpServer := mcp.NewServer(&mcp.Implementation{
-		Name:    h.cfg.Log.Service,
-		Version: h.cfg.Log.Version,
-	}, nil)
-	usersApp.RegisterTools(mcpServer)
-	mcpServer.AddReceivingMiddleware(mcpMetrics.Middleware(h.logger.With("app", "mcp")))
-
 	if err := identity.MountMCP(router, mcpServer, identity.MCPConfig{
 		Issuer:         h.cfg.MCP.Issuer,
 		Resource:       h.cfg.MCP.Resource,
@@ -204,4 +206,36 @@ func (h *host) configureServers(router chi.Router, httpMetrics *telemetry.HTTPMe
 		Handler:           adminMux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+}
+
+func hostNotFound(w http.ResponseWriter, _ *http.Request) {
+	problem.Write(w, problem.New(http.StatusNotFound, "The requested resource was not found."))
+}
+
+func hostMethodNotAllowed(router chi.Router) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if allowed := allowedMethods(router, r.URL.Path); len(allowed) > 0 {
+			w.Header().Set("Allow", strings.Join(allowed, ", "))
+		}
+		problem.Write(w, problem.New(http.StatusMethodNotAllowed, "The request method is not allowed."))
+	}
+}
+
+func allowedMethods(router chi.Router, path string) []string {
+	methods := []string{
+		http.MethodGet,
+		http.MethodHead,
+		http.MethodPost,
+		http.MethodPut,
+		http.MethodPatch,
+		http.MethodDelete,
+		http.MethodOptions,
+	}
+	allowed := make([]string, 0, len(methods))
+	for _, method := range methods {
+		if router.Match(chi.NewRouteContext(), method, path) {
+			allowed = append(allowed, method)
+		}
+	}
+	return allowed
 }

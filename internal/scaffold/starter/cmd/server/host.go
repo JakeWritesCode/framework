@@ -107,8 +107,9 @@ func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, e
 				URL:      cfg.Rabbit.URL,
 				Exchange: cfg.Rabbit.Exchange,
 			},
-			ExpectedQueues: cfg.Rabbit.ExpectedQueues,
-			Metrics:        metrics.rabbit,
+			ExpectedQueues:   cfg.Rabbit.ExpectedQueues,
+			ExpectedBindings: cfg.Rabbit.ExpectedBindings,
+			Metrics:          metrics.rabbit,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("create RabbitMQ publisher: %w", err)
@@ -254,9 +255,18 @@ func (h *host) serve(ctx context.Context) error {
 	}
 
 	stopWorkers()
-	workers.Wait()
 	if h.rabbit != nil {
 		_ = h.rabbit.Close()
+	}
+	workersDone := make(chan struct{})
+	go func() {
+		workers.Wait()
+		close(workersDone)
+	}()
+	select {
+	case <-workersDone:
+	case <-shutdownCtx.Done():
+		errs = append(errs, errors.New("workers did not stop before shutdown timeout"))
 	}
 	h.closeAccessTokens()
 	h.pool.Close()

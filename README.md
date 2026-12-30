@@ -4,12 +4,15 @@ A Go starter for building apps that share a Postgres database. The bundled
 `users` app includes migrations, OIDC browser sign-in, signed API and MCP
 access-token verification, profile read/update/delete endpoints, a
 transactional outbox, optional RabbitMQ delivery through an opt-in `progress`
-subscriber and host telemetry. Generate it with `go tool framework init
---with users`; `add` and `startapp` scaffolding commands are future work.
+subscriber and host telemetry. Generate or extend projects with
+`go tool framework init --with users`, `add users` and `startapp <name>`.
 
 ## Generate a project
 
-Install the pinned tool in a new Go module, then generate the editable starter:
+These commands run from the root of a new Go module. `v0.1.0` is the planned
+published version and is not published yet; until then use a local candidate
+tool (the repository's `make test-starter` demonstrates installing one from a
+temporary module proxy) or replace the version with the published release.
 
 ```sh
 go mod init example.com/garden
@@ -19,27 +22,24 @@ go tool framework init --with users
 
 `init` checks for conflicts before writing, rewrites project imports while
 keeping `example.com/you/framework` imports, pins the OpenAPI generator and
-runs `go mod tidy`. In an existing module, `go tool framework add users`
-installs the app with the next available migration numbers, leaves
-hand-written host files untouched and prints the host wiring to apply. Use
-`go tool framework startapp invoices` to scaffold an editable blank app for
-another domain with its own empty OpenAPI contract, events package and next
-migration; it prints the host wiring and exposes no operations until defined. `make test-starter` builds an unpublished candidate into a
-temporary local module proxy and verifies generation, migration, HTTP/MCP
-tests and OpenAPI regeneration outside this repository.
+runs `go mod tidy`. In an existing module with numbered migrations, use
+`go tool framework add users` instead: it allocates the next migration numbers,
+leaves hand-written host files and existing data untouched, and prints the host
+wiring to apply. Use `go tool framework startapp invoices` to scaffold an
+editable blank app for another domain with its own empty OpenAPI contract,
+events package and next migration; it prints the host wiring and exposes no
+operations until defined.
 
-## Run the starter
+## Run the generated project
 
-Use Go 1.26.12, Docker Compose and a Logto OSS issuer (or an existing OIDC
-issuer). See [Deploy Logto on Coolify](docs/auth/logto.md), or run it locally
-for development.
+Run these commands from the generated project module root.
 
 ```sh
-cd internal/scaffold/starter
 docker compose up -d --wait postgres
 cp .env.example .env
 ```
 
+`.env` is ignored by the generated `.gitignore`; keep `.env.example` tracked.
 Register **three separate clients** in Logto as described in
 [Register project clients](docs/auth/clients.md): a browser client, a direct API
 client and an MCP client. Then edit `.env` with:
@@ -61,7 +61,9 @@ go run ./cmd/server migrate
 go run ./cmd/server serve
 ```
 
-Then open the browser login path with an explicit local return URL:
+The migration command runs `migrations.Up`; `/readyz` runs `migrations.Ready`
+with requirements derived when the project was generated. Then open the
+browser login path with an explicit local return URL:
 
 ```text
 http://127.0.0.1:8080/auth/login?return=/v1/users/me
@@ -73,11 +75,41 @@ writes `users.deleted.v1` to the outbox: `OUTBOX_MODE=pending` is the example
 default, while `OUTBOX_MODE=local_only` records bounded local-only rows. The
 host schedules an outbox relay pass; pending rows wait until a publisher is
 configured, while queue depth, oldest pending age and failures are reported.
-Set `RABBIT_URL` and optionally `RABBIT_EXCHANGE` to publish pending events
-through RabbitMQ; run the example subscriber with `go run ./cmd/progress`.
-Without `RABBIT_URL`, the default starter stays broker-free. Stop `serve`
-with SIGTERM or Ctrl-C so in-flight requests drain; `docker compose down`
-stops Postgres without deleting its volume.
+Stop `serve` with SIGTERM or Ctrl-C so in-flight requests drain;
+`docker compose down` stops Postgres without deleting its volume.
+
+### Optional RabbitMQ delivery
+
+Start the optional broker profile and the example subscriber before enabling
+the publisher:
+
+```sh
+docker compose --profile rabbit up -d --wait postgres rabbitmq
+# With .env loaded and the Rabbit settings uncommented (RABBIT_URL uses the
+# framework/framework credentials created by compose), start the subscriber:
+go run ./cmd/progress
+# In another shell with the same .env loaded, start the server:
+go run ./cmd/server serve
+```
+
+The progress subscriber exposes private metrics at
+`http://127.0.0.1:9091/metrics` by default (`PROGRESS_ADMIN_ADDR` overrides it).
+The Rabbit example settings use `amqp://framework:framework@127.0.0.1:5672/`
+and `RABBIT_EXPECTED_BINDINGS=progress.users.deleted:users.deleted.v1` so the
+publisher verifies and establishes the required queue binding. Without
+`RABBIT_URL`, the default starter stays broker-free.
+
+## Run the checked-in starter
+
+Checkout-only steps for contributors (not needed in a generated project):
+
+```sh
+cd internal/scaffold/starter
+docker compose up -d --wait postgres
+cp .env.example .env
+```
+
+The `.env` and server commands above apply unchanged from that directory.
 
 ## Run the checks
 

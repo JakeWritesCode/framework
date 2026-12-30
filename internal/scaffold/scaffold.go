@@ -12,10 +12,8 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"runtime/debug"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -43,8 +41,6 @@ type AddResult struct {
 	Migrations []Migration
 	Wiring     string
 }
-
-var migrationFilePattern = regexp.MustCompile(`^([0-9]+)_.*\.sql$`)
 
 type goModInfo struct {
 	Module struct {
@@ -77,8 +73,26 @@ func Init(ctx context.Context, dir string) error {
 	if err := validateModulePath(info.Module.Path); err != nil {
 		return err
 	}
+	migrationsDir := filepath.Join(root, "internal", "db", "migrations")
+	existing, err := inspectExistingMigrations(migrationsDir)
+	if err != nil {
+		return fmt.Errorf("framework init: %w", err)
+	}
+	if len(existing.files) > 0 {
+		return fmt.Errorf(
+			"framework init: project already has numbered migrations (%s); use go tool framework add users to allocate the next migration numbers",
+			strings.Join(existing.files, ", "),
+		)
+	}
 	files, err := renderStarter(info.Module.Path)
 	if err != nil {
+		return err
+	}
+	requiredVersion, err := renderedMigrationVersion(files)
+	if err != nil {
+		return err
+	}
+	if err := applyMigrationPackage(root, info.Module.Path, files, requiredVersion, starterUsersRequiredTables); err != nil {
 		return err
 	}
 	if err := preflight(root, files); err != nil {
@@ -112,6 +126,15 @@ func AddUsers(ctx context.Context, dir string) (AddResult, error) {
 	}
 	files, migrations, err := planAddUsers(root, rendered)
 	if err != nil {
+		return result, err
+	}
+	requiredVersion := int64(0)
+	for _, migration := range migrations {
+		if version, parseErr := migrationVersion(migration.Target); parseErr == nil && version > requiredVersion {
+			requiredVersion = version
+		}
+	}
+	if err := applyMigrationPackage(root, info.Module.Path, files, requiredVersion, starterUsersRequiredTables); err != nil {
 		return result, err
 	}
 	if err := preflight(root, files); err != nil {
@@ -151,6 +174,17 @@ func installFiles(ctx context.Context, root string, info goModInfo, files map[st
 	if sumErr != nil && !errors.Is(sumErr, os.ErrNotExist) {
 		return fmt.Errorf("read go.sum: %w", sumErr)
 	}
+	ignorePath := filepath.Join(root, ".gitignore")
+	originalIgnore, ignoreErr := os.ReadFile(ignorePath)
+	hadIgnore := ignoreErr == nil
+	ignoreMode := os.FileMode(0o644)
+	if ignoreErr == nil {
+		if info, statErr := os.Stat(ignorePath); statErr == nil {
+			ignoreMode = info.Mode().Perm()
+		}
+	} else if !errors.Is(ignoreErr, os.ErrNotExist) {
+		return fmt.Errorf("read .gitignore: %w", ignoreErr)
+	}
 
 	writtenFiles := make([]string, 0, len(files))
 	createdDirs := make(map[string]struct{})
@@ -176,7 +210,16 @@ func installFiles(ctx context.Context, root string, info goModInfo, files map[st
 		} else {
 			_ = os.Remove(sumPath)
 		}
+		if hadIgnore {
+			_ = os.WriteFile(ignorePath, originalIgnore, ignoreMode)
+		} else {
+			_ = os.Remove(ignorePath)
+		}
 	}()
+
+	if err := ensureEnvIgnored(root); err != nil {
+		return err
+	}
 
 	editArgs := []string{"mod", "edit"}
 	if !hasRequire(info, FrameworkModule) {
@@ -208,10 +251,9 @@ func installFiles(ctx context.Context, root string, info goModInfo, files map[st
 		if err := mkdirAllTracked(root, dir, createdDirs); err != nil {
 			return fmt.Errorf("create directory for %s: %w", name, err)
 		}
-		if err := os.WriteFile(target, files[name], 0o644); err != nil {
+		if err := writeFileExclusive(target, files[name], &writtenFiles); err != nil {
 			return fmt.Errorf("write %s: %w", name, err)
 		}
-		writtenFiles = append(writtenFiles, target)
 	}
 
 	if err := runGo(ctx, root, "mod", "tidy"); err != nil {
@@ -257,49 +299,7 @@ func planAddUsers(root string, rendered map[string][]byte) (map[string][]byte, [
 		next++
 	}
 
-	migrationPackage := filepath.Join(migrationsDir, "migrations.go")
-	info, statErr := os.Lstat(migrationPackage)
-	switch {
-	case errors.Is(statErr, os.ErrNotExist):
-		files["internal/db/migrations/migrations.go"] = rendered["internal/db/migrations/migrations.go"]
-	case statErr != nil:
-		return nil, nil, fmt.Errorf("framework add: inspect migrations.go: %w", statErr)
-	case !info.Mode().IsRegular():
-		return nil, nil, errors.New("framework add: internal/db/migrations/migrations.go is not a regular file")
-	}
 	return files, migrations, nil
-}
-
-func nextMigrationNumber(dir string) (int, int, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return 1, 5, nil
-	}
-	if err != nil {
-		return 0, 0, fmt.Errorf("framework add: inspect migrations: %w", err)
-	}
-	maxVersion := 0
-	width := 5
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		match := migrationFilePattern.FindStringSubmatch(entry.Name())
-		if match == nil {
-			continue
-		}
-		version, err := strconv.Atoi(match[1])
-		if err != nil {
-			continue
-		}
-		if len(match[1]) > width {
-			width = len(match[1])
-		}
-		if version > maxVersion {
-			maxVersion = version
-		}
-	}
-	return maxVersion + 1, width, nil
 }
 
 func addUsersWiring(modulePath string, migrations []Migration) string {
@@ -479,17 +479,85 @@ func mkdirAllTracked(root, dir string, created map[string]struct{}) error {
 	if dir == root || dir == "." || dir == "" {
 		return nil
 	}
-	if info, err := os.Stat(dir); err == nil {
+	info, err := os.Stat(dir)
+	if err == nil {
 		if !info.IsDir() {
 			return fmt.Errorf("%s is not a directory", dir)
 		}
 		return nil
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	for current := dir; current != root && strings.HasPrefix(current, root+string(os.PathSeparator)); current = filepath.Dir(current) {
-		created[current] = struct{}{}
+	var missing []string
+	for current := dir; ; current = filepath.Dir(current) {
+		info, statErr := os.Stat(current)
+		if statErr == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("%s is not a directory", current)
+			}
+			break
+		}
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+		missing = append(missing, current)
+		if current == root || current == filepath.Dir(current) {
+			break
+		}
+	}
+	for index := len(missing) - 1; index >= 0; index-- {
+		path := missing[index]
+		if err := os.Mkdir(path, 0o755); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return err
+		}
+		created[path] = struct{}{}
+	}
+	return nil
+}
+
+func writeFileExclusive(target string, data []byte, written *[]string) error {
+	file, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	*written = append(*written, target)
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+func ensureEnvIgnored(root string) error {
+	path := filepath.Join(root, ".gitignore")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.WriteFile(path, []byte(".env\n"), 0o644)
+	}
+	if err != nil {
+		return fmt.Errorf("read .gitignore: %w", err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == ".env" || line == "/.env" {
+			return nil
+		}
+	}
+	mode := os.FileMode(0o644)
+	if info, statErr := os.Stat(path); statErr == nil {
+		mode = info.Mode().Perm()
+	}
+	updated := append([]byte(nil), data...)
+	if len(updated) > 0 && updated[len(updated)-1] != '\n' {
+		updated = append(updated, '\n')
+	}
+	updated = append(updated, []byte(".env\n")...)
+	if err := os.WriteFile(path, updated, mode); err != nil {
+		return fmt.Errorf("update .gitignore: %w", err)
 	}
 	return nil
 }

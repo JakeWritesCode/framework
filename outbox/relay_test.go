@@ -24,15 +24,18 @@ import (
 
 func withOutbox(t *testing.T, fn func(*pgxpool.Pool)) {
 	t.Helper()
-	path := filepath.Join(
-		"..", "internal", "scaffold", "starter", "internal", "db", "migrations", "00003_outbox.sql",
-	)
-	sqlBytes, err := os.ReadFile(path)
+	base := filepath.Join("..", "internal", "scaffold", "starter", "internal", "db", "migrations")
+	outboxSQL, err := os.ReadFile(filepath.Join(base, "00003_outbox.sql"))
 	if err != nil {
 		t.Fatalf("read outbox migration: %v", err)
 	}
+	retriesSQL, err := os.ReadFile(filepath.Join(base, "00005_outbox_transport_retries.sql"))
+	if err != nil {
+		t.Fatalf("read outbox transport migration: %v", err)
+	}
 	migrations := fstest.MapFS{
-		"00003_outbox.sql": &fstest.MapFile{Data: sqlBytes},
+		"00003_outbox.sql":                   &fstest.MapFile{Data: outboxSQL},
+		"00005_outbox_transport_retries.sql": &fstest.MapFile{Data: retriesSQL},
 	}
 	apptest.WithPostgres(t, fs.FS(migrations), func(db apptest.Postgres) {
 		fn(db.Pool)
@@ -77,14 +80,15 @@ func testRelay(
 }
 
 type rowState struct {
-	Status      string
-	Attempts    int
-	LeaseOwner  *string
-	LastError   *string
-	AvailableAt time.Time
-	ExpiresAt   *time.Time
-	SentAt      *time.Time
-	Payload     string
+	Status            string
+	Attempts          int
+	TransportAttempts int
+	LeaseOwner        *string
+	LastError         *string
+	AvailableAt       time.Time
+	ExpiresAt         *time.Time
+	SentAt            *time.Time
+	Payload           string
 }
 
 func readRow(t *testing.T, pool *pgxpool.Pool, id string) rowState {
@@ -92,12 +96,13 @@ func readRow(t *testing.T, pool *pgxpool.Pool, id string) rowState {
 	var state rowState
 	if err := pool.QueryRow(
 		context.Background(),
-		`SELECT status::text, attempts, lease_owner, last_error, available_at, expires_at, sent_at, payload::text
+		`SELECT status::text, attempts, transport_attempts, lease_owner, last_error, available_at, expires_at, sent_at, payload::text
 		 FROM outbox_events WHERE id = $1::uuid`,
 		id,
 	).Scan(
 		&state.Status,
 		&state.Attempts,
+		&state.TransportAttempts,
 		&state.LeaseOwner,
 		&state.LastError,
 		&state.AvailableAt,
@@ -521,4 +526,155 @@ func metricHasLabels(metric *dto.Metric, labels map[string]string) bool {
 		}
 	}
 	return true
+}
+
+func TestRelayTransientOutageKeepsEventAttemptBudget(t *testing.T) {
+	withOutbox(t, func(pool *pgxpool.Pool) {
+		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		now := base
+		current := func() time.Time { return now }
+		envelope := insertOutboxEvent(t, pool, Config{}, "users.deleted.v1", base, "req-outage", map[string]string{"user_id": "user-outage"})
+		relay := testRelay(pool, "worker-outage", current, func(cfg *RelayConfig) {
+			cfg.BaseBackoff = 10 * time.Second
+			cfg.MaxBackoff = 25 * time.Second
+			cfg.MaxAttempts = 2
+		})
+		transportFailure := func(context.Context, Envelope) error {
+			return Transient(errors.New("broker connection refused"))
+		}
+		wantBackoff := []time.Duration{10 * time.Second, 20 * time.Second, 25 * time.Second, 25 * time.Second, 25 * time.Second}
+		for index, want := range wantBackoff {
+			result, err := relay.Pass(context.Background(), transportFailure)
+			if err != nil {
+				t.Fatalf("outage pass %d: %v", index+1, err)
+			}
+			if result.Retried != 1 || result.Failed != 0 || result.Sent != 0 {
+				t.Fatalf("outage pass %d result = %+v, want Retried=1", index+1, result)
+			}
+			state := readRow(t, pool, envelope.ID)
+			if state.Status != "pending" || state.Attempts != 0 || state.TransportAttempts != index+1 {
+				t.Fatalf("outage pass %d state = %+v", index+1, state)
+			}
+			if state.LastError == nil || *state.LastError != "transport_unavailable" {
+				t.Fatalf("outage pass %d last_error = %v", index+1, state.LastError)
+			}
+			if !state.AvailableAt.Equal(now.Add(want)) {
+				t.Fatalf("outage pass %d available_at = %s, want %s", index+1, state.AvailableAt, now.Add(want))
+			}
+			now = state.AvailableAt
+		}
+		var sentID string
+		result, err := relay.Pass(context.Background(), func(_ context.Context, event Envelope) error {
+			sentID = event.ID
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("recovery pass: %v", err)
+		}
+		if result.Sent != 1 || sentID != envelope.ID {
+			t.Fatalf("recovery result=%+v id=%q want=%q", result, sentID, envelope.ID)
+		}
+		state := readRow(t, pool, envelope.ID)
+		if state.Status != "sent" || state.Attempts != 1 || state.TransportAttempts != 0 {
+			t.Fatalf("recovered state = %+v", state)
+		}
+
+		// Event-specific failures still consume their own bounded budget.
+		eventEnvelope := insertOutboxEvent(t, pool, Config{}, "users.deleted.v1", now, "req-event-failure", map[string]string{"user_id": "user-event"})
+		eventRelay := testRelay(pool, "worker-event", current, func(cfg *RelayConfig) {
+			cfg.BaseBackoff = time.Second
+			cfg.MaxBackoff = time.Second
+			cfg.MaxAttempts = 2
+		})
+		for pass := 1; pass <= 2; pass++ {
+			if _, err := eventRelay.Pass(context.Background(), func(context.Context, Envelope) error {
+				return errors.New("unroutable event")
+			}); err != nil {
+				t.Fatalf("event failure pass %d: %v", pass, err)
+			}
+			now = now.Add(time.Second)
+		}
+		state = readRow(t, pool, eventEnvelope.ID)
+		if state.Status != "failed" || state.Attempts != 2 {
+			t.Fatalf("event-specific terminal state = %+v", state)
+		}
+	})
+}
+
+func TestRelayStaleWorkerStopsAndUntouchedRowsKeepAttempts(t *testing.T) {
+	withOutbox(t, func(pool *pgxpool.Pool) {
+		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		now := base
+		current := func() time.Time { return now }
+		first := insertOutboxEvent(t, pool, Config{}, "users.deleted.v1", base.Add(-2*time.Second), "req-stale-1", map[string]string{"user_id": "u1"})
+		second := insertOutboxEvent(t, pool, Config{}, "users.deleted.v1", base.Add(-time.Second), "req-stale-2", map[string]string{"user_id": "u2"})
+		third := insertOutboxEvent(t, pool, Config{}, "users.deleted.v1", base, "req-stale-3", map[string]string{"user_id": "u3"})
+		relayA := testRelay(pool, "worker-a", current, func(cfg *RelayConfig) {
+			cfg.BatchSize = 3
+			cfg.LeaseDuration = 30 * time.Second
+			cfg.PublishTimeout = 10 * time.Second
+		})
+		relayB := testRelay(pool, "worker-b", current, func(cfg *RelayConfig) {
+			cfg.BatchSize = 3
+			cfg.LeaseDuration = 30 * time.Second
+			cfg.PublishTimeout = 10 * time.Second
+		})
+		started := make(chan string, 1)
+		release := make(chan struct{})
+		resultA := make(chan PassResult, 1)
+		errA := make(chan error, 1)
+		go func() {
+			result, err := relayA.Pass(context.Background(), func(_ context.Context, event Envelope) error {
+				started <- event.ID
+				<-release
+				now = base.Add(40 * time.Second)
+				return nil
+			})
+			resultA <- result
+			errA <- err
+		}()
+
+		select {
+		case id := <-started:
+			if id != first.ID {
+				t.Fatalf("worker A first published %q, want %q", id, first.ID)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("worker A did not start publishing")
+		}
+
+		var publishedB []string
+		resultB, err := relayB.Pass(context.Background(), func(_ context.Context, event Envelope) error {
+			publishedB = append(publishedB, event.ID)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("worker B pass: %v", err)
+		}
+		if resultB.Sent != 2 || len(publishedB) != 2 {
+			t.Fatalf("worker B result=%+v published=%v, want rows 2 and 3", resultB, publishedB)
+		}
+		for _, id := range publishedB {
+			if id == first.ID {
+				t.Fatalf("worker B claimed worker A's active lease %q", id)
+			}
+		}
+		close(release)
+		if err := <-errA; err != nil {
+			t.Fatalf("worker A pass: %v", err)
+		}
+		if result := <-resultA; result.Claimed != 1 || result.Sent != 0 || result.LeaseLost != 1 {
+			t.Fatalf("worker A stale result = %+v, want Claimed=1 LeaseLost=1", result)
+		}
+		for _, event := range []Envelope{second, third} {
+			state := readRow(t, pool, event.ID)
+			if state.Status != "sent" || state.Attempts != 1 {
+				t.Fatalf("untouched row %s state = %+v, want sent attempts=1", event.ID, state)
+			}
+		}
+		firstState := readRow(t, pool, first.ID)
+		if firstState.Status != "pending" || firstState.Attempts != 1 {
+			t.Fatalf("abandoned lease state = %+v", firstState)
+		}
+	})
 }

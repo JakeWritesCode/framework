@@ -41,6 +41,7 @@ const (
 
 type fixture struct {
 	pool        *pgxpool.Pool
+	app         *App
 	service     *domain.Service
 	schema      string
 	router      chi.Router
@@ -121,6 +122,25 @@ func withUsersConfig(t *testing.T, mutateConfig func(*Config), fn func(*fixture)
 		accessTokens.SetAccounts(app.Accounts())
 
 		router := chi.NewRouter()
+		router.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+			problem.Write(w, problem.New(http.StatusNotFound, "The requested resource was not found."))
+		})
+		router.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+			methods := []string{
+				http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+				http.MethodPatch, http.MethodDelete, http.MethodOptions,
+			}
+			allowed := make([]string, 0, len(methods))
+			for _, method := range methods {
+				if router.Match(chi.NewRouteContext(), method, r.URL.Path) {
+					allowed = append(allowed, method)
+				}
+			}
+			if len(allowed) > 0 {
+				w.Header().Set("Allow", strings.Join(allowed, ", "))
+			}
+			problem.Write(w, problem.New(http.StatusMethodNotAllowed, "The request method is not allowed."))
+		})
 		router.Get("/", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
@@ -148,6 +168,7 @@ func withUsersConfig(t *testing.T, mutateConfig func(*Config), fn func(*fixture)
 
 		fn(&fixture{
 			pool:        db.Pool,
+			app:         app,
 			service:     app.users,
 			schema:      db.Schema,
 			router:      router,
@@ -1709,6 +1730,62 @@ func TestUpdateProfileThrottlingLeavesRowUnchanged(t *testing.T) {
 	})
 }
 
+func TestRoutesPreserveHostErrorHandlers(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		router := chi.NewRouter()
+		router.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Host-Handler", "not-found")
+			w.WriteHeader(http.StatusTeapot)
+		})
+		router.MethodNotAllowed(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Host-Handler", "method-not-allowed")
+			w.WriteHeader(http.StatusTeapot)
+		})
+		f.app.Routes(router)
+
+		notFound := httptest.NewRecorder()
+		router.ServeHTTP(notFound, httptest.NewRequest(http.MethodGet, "/unrelated-page", nil))
+		if notFound.Code != http.StatusTeapot || notFound.Header().Get("X-Host-Handler") != "not-found" {
+			t.Fatalf("custom NotFound handler replaced: status=%d header=%q", notFound.Code, notFound.Header().Get("X-Host-Handler"))
+		}
+		method := httptest.NewRecorder()
+		router.ServeHTTP(method, httptest.NewRequest(http.MethodPost, "/v1/users/me", nil))
+		if method.Code != http.StatusTeapot || method.Header().Get("X-Host-Handler") != "method-not-allowed" {
+			t.Fatalf("custom MethodNotAllowed handler replaced: status=%d header=%q", method.Code, method.Header().Get("X-Host-Handler"))
+		}
+	})
+}
+
+func TestWriteLimitsArePerActorBehindSharedProxy(t *testing.T) {
+	withUsersConfig(t, func(cfg *Config) {
+		cfg.WriteRateBurst = 1
+		cfg.WriteRateInterval = time.Minute
+	}, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		secondActor := identity.Actor{UserID: "22222222-2222-4222-8222-222222222222"}
+		f.SeedProfile(t, secondActor, "Grace Hopper")
+		tokenA := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+		tokenB := f.apiWriteToken(t, secondActor.UserID, identity.APIScopeProfileWrite)
+
+		resp, body := apiPatchRequest(t, f, tokenA, nil, "", `{"name":"Ada One"}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("first user write status = %d: %s", resp.StatusCode, body)
+		}
+		resp, body = apiPatchRequest(t, f, tokenA, nil, "", `{"name":"Ada Two"}`)
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("same-user throttled status = %d, want 429: %s", resp.StatusCode, body)
+		}
+		retryAfter := resp.Header.Get("Retry-After")
+		if retryAfter == "" || retryAfter == "1" {
+			t.Fatalf("Retry-After = %q, want limiter-derived delay", retryAfter)
+		}
+		resp, body = apiPatchRequest(t, f, tokenB, nil, "", `{"name":"Grace One"}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("second user behind same proxy status = %d, want 200: %s", resp.StatusCode, body)
+		}
+	})
+}
+
 func TestUpdateProfileDeadlineReturnsTimeoutAndLeavesRowUnchanged(t *testing.T) {
 	withUsersConfig(t, func(cfg *Config) {
 		cfg.RequestTimeout = 50 * time.Millisecond
@@ -2573,6 +2650,72 @@ func TestValidTokenCannotProvisionOrReviveUser(t *testing.T) {
 				bindingsBefore,
 				bindingsAfterBlock,
 			)
+		}
+	})
+}
+
+func TestStalledBodyRequestBoundedAndLeavesRowUnchanged(t *testing.T) {
+	withUsersConfig(t, func(cfg *Config) {
+		cfg.RequestTimeout = 50 * time.Millisecond
+	}, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		token := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+		reader, writer := io.Pipe()
+		defer func() { _ = writer.Close() }()
+		go func() {
+			_, _ = writer.Write([]byte(`{"name":"Incomplete`))
+		}()
+		req, err := http.NewRequest(http.MethodPatch, f.baseURL+"/v1/users/me", reader)
+		if err != nil {
+			t.Fatalf("build stalled PATCH: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		client := &http.Client{Timeout: 5 * time.Second}
+		start := time.Now()
+		resp, err := client.Do(req)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("stalled PATCH failed: %v after %s", err, elapsed)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		if elapsed > 2*time.Second {
+			t.Fatalf("stalled PATCH took %s, want bounded", elapsed)
+		}
+		if resp.StatusCode != http.StatusGatewayTimeout && resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("stalled PATCH status = %d, want bounded timeout/bad-request: %s", resp.StatusCode, body)
+		}
+		if got := profileDisplayName(t, f, f.actor.UserID); got != "Ada Lovelace" {
+			t.Fatalf("stalled PATCH changed display name to %q", got)
+		}
+	})
+}
+
+func TestThrottledDeleteReturnsContractProblem(t *testing.T) {
+	withUsersConfig(t, func(cfg *Config) {
+		cfg.WriteRateBurst = 1
+		cfg.WriteRateInterval = time.Minute
+	}, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		token := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+		f.Exec(t, "ALTER TABLE outbox_events RENAME TO outbox_events_unavailable")
+		first, firstBody := deleteProfileRequest(t, f, token, nil, "", "throttle-delete-1")
+		if first.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("first DELETE status = %d, want failed write before throttle bucket consumed: %s", first.StatusCode, firstBody)
+		}
+		second, secondBody := deleteProfileRequest(t, f, token, nil, "", "throttle-delete-2")
+		if second.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("second DELETE status = %d, want 429: %s", second.StatusCode, secondBody)
+		}
+		if second.Header.Get("Content-Type") != problem.ContentType {
+			t.Fatalf("DELETE 429 Content-Type = %q", second.Header.Get("Content-Type"))
+		}
+		if second.Header.Get("Retry-After") == "" {
+			t.Fatal("DELETE 429 missing Retry-After")
+		}
+		if got := profileDisplayName(t, f, f.actor.UserID); got != "Ada Lovelace" {
+			t.Fatalf("unavailable outbox DELETE changed profile to %q", got)
 		}
 	})
 }

@@ -77,6 +77,10 @@ func TestGeneratedProjectFromLocalProxy(t *testing.T) {
 	runTestCommand(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "init", "--with", "users")
 
 	assertGeneratedProject(t, projectDir, repoRoot)
+	ignoreData, err := os.ReadFile(filepath.Join(projectDir, ".gitignore"))
+	if err != nil || !strings.Contains(string(ignoreData), ".env\n") {
+		t.Fatalf("generated .gitignore missing .env rule: %v %q", err, ignoreData)
+	}
 	runTestCommand(t, ctx, projectDir, baseEnv, "go", "build", "./...")
 
 	databaseName := "starter_" + randomSuffix(t)
@@ -226,6 +230,7 @@ func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
 		"internal/db/migrations/00004_progress.sql",
 		"compose.yaml",
 		".env.example",
+		".gitignore",
 	} {
 		if _, err := os.Stat(filepath.Join(projectDir, filepath.FromSlash(required))); err != nil {
 			t.Errorf("generated project missing %s: %v", required, err)
@@ -515,7 +520,7 @@ func TestAddUsersToExistingModulePreservesDataAndConflicts(t *testing.T) {
 			t.Errorf("added file %s content mismatch", relative)
 		}
 	}
-	for _, migrationName := range []string{"00002_users.sql", "00003_sessions.sql", "00004_outbox.sql", "00005_progress.sql"} {
+	for _, migrationName := range []string{"00002_users.sql", "00003_sessions.sql", "00004_outbox.sql", "00005_progress.sql", "00006_outbox_transport_retries.sql"} {
 		path := filepath.Join(migrationsDir, migrationName)
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("allocated migration %s missing: %v", migrationName, err)
@@ -588,8 +593,8 @@ func main() {
 	if err := pool.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("schema version after add users migration = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("schema version after add users migration = %d, want 6", version)
 	}
 	assertMigratedSchema(t, ctx, testURL.String())
 
@@ -616,8 +621,8 @@ func main() {
 	if err == nil {
 		t.Fatalf("init succeeded after project files exist:\n%s", initOutput)
 	}
-	if !strings.Contains(initOutput, "refusing to overwrite") {
-		t.Fatalf("init conflict output did not explain conflict:\n%s", initOutput)
+	if !strings.Contains(initOutput, "refusing to overwrite") && !strings.Contains(initOutput, "use go tool framework add users") {
+		t.Fatalf("init conflict output did not explain conflict or migration guidance:\n%s", initOutput)
 	}
 	assertProjectSnapshotEqual(t, before, snapshotProjectFiles(t, projectDir), "init conflict")
 
@@ -768,11 +773,11 @@ func runStartAppScenario(
 	startOutput := runTestCommandOutput(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "startapp", "invoices")
 	for _, want := range []string{
 		`"example.com/garden/internal/invoices"`,
-		`"example.com/you/framework/identity"`,
-		"invoicesApp, err := invoices.New(pool, invoices.Config{",
+		`invoicesApp, err := invoices.New(h.pool, invoices.Config{`,
+		`return nil, fmt.Errorf("create invoices app: %w", err)`,
 		"invoicesApp.Routes(router)",
 		"invoicesApp.RegisterTools(mcpServer)",
-		"internal/db/migrations/00005_invoices.sql",
+		"internal/db/migrations/00006_invoices.sql",
 	} {
 		if !strings.Contains(startOutput, want) {
 			t.Errorf("startapp output missing %q:\n%s", want, startOutput)
@@ -790,7 +795,7 @@ func runStartAppScenario(
 		"internal/invoices/openapi.yaml",
 		"internal/invoices/events/events.go",
 		"internal/invoices/invoices_test.go",
-		"internal/db/migrations/00005_invoices.sql",
+		"internal/db/migrations/00006_invoices.sql",
 	} {
 		if _, err := os.Stat(filepath.Join(projectDir, filepath.FromSlash(required))); err != nil {
 			t.Errorf("startapp did not create %s: %v", required, err)
@@ -809,6 +814,10 @@ func runStartAppScenario(
 	// The blank app must construct, register with the host routers and expose
 	// no HTTP operations or MCP tools.
 	runTestCommand(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "./internal/invoices")
+	listed := runTestCommandOutput(t, ctx, projectDir, baseEnv, "go", "list", "./...")
+	if !strings.Contains(listed, modulePath+"/internal/invoices") {
+		t.Fatalf("go list ./... did not include invoices package:\n%s", listed)
+	}
 
 	blankAPI, err := os.ReadFile(filepath.Join(projectDir, "internal/invoices/internal/ingress/api/api.gen.go"))
 	if err != nil {
@@ -823,7 +832,7 @@ func runStartAppScenario(
 		t.Fatal("regenerating blank app OpenAPI bindings changed api.gen.go")
 	}
 
-	migrationPath := filepath.Join(projectDir, "internal", "db", "migrations", "00005_invoices.sql")
+	migrationPath := filepath.Join(projectDir, "internal", "db", "migrations", "00006_invoices.sql")
 	filledMigration := `-- +goose Up
 CREATE TABLE invoices (
     id text PRIMARY KEY,
@@ -1140,7 +1149,7 @@ func TestInvoiceHTTPAndMCPReturnSameRow(t *testing.T) {
 		}
 	}
 	runTestCommand(t, ctx, projectDir, baseEnv, "go", "generate", "./internal/invoices/internal/ingress/api")
-	patchHostForInvoices(t, ctx, projectDir, modulePath, baseEnv)
+	patchHostForInvoices(t, ctx, projectDir, modulePath, startOutput, baseEnv)
 
 	runTestCommand(t, ctx, projectDir, starterTestEnv(proxyChain, map[string]string{
 		"DATABASE_URL": testURL,
@@ -1161,8 +1170,8 @@ func TestInvoiceHTTPAndMCPReturnSameRow(t *testing.T) {
 	if err := migrationConn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&schemaVersion); err != nil {
 		t.Fatalf("read schema version after startapp migration: %v", err)
 	}
-	if schemaVersion != 5 {
-		t.Fatalf("schema version after invoices migration = %d, want 5", schemaVersion)
+	if schemaVersion != 6 {
+		t.Fatalf("schema version after invoices migration = %d, want 6", schemaVersion)
 	}
 
 	runTestCommand(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "./...")
@@ -1172,7 +1181,7 @@ func TestInvoiceHTTPAndMCPReturnSameRow(t *testing.T) {
 	}
 
 	beforeConflicts := snapshotProjectFiles(t, projectDir)
-	for _, invalidName := range []string{"../escape", "Invoices", "func", "foo/bar", "main"} {
+	for _, invalidName := range []string{"../escape", "Invoices", "func", "foo/bar", "main", "vendor", "internal", "testdata"} {
 		output, err := runTestCommandOutputErr(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "startapp", invalidName)
 		if err == nil {
 			t.Fatalf("startapp %q succeeded, want error:\n%s", invalidName, output)
@@ -1191,8 +1200,12 @@ func TestInvoiceHTTPAndMCPReturnSameRow(t *testing.T) {
 	}
 }
 
-func patchHostForInvoices(t *testing.T, ctx context.Context, projectDir, modulePath string, baseEnv []string) {
+func patchHostForInvoices(t *testing.T, ctx context.Context, projectDir, modulePath, wiring string, baseEnv []string) {
 	t.Helper()
+	importLine := wiringSection(t, wiring, "Imports in cmd/server/host_setup.go:")
+	construction := wiringSection(t, wiring, "Construction in buildRouter, after usersApp accounts are wired:")
+	httpLine := wiringSection(t, wiring, "HTTP in buildRouter, after usersApp.Routes(router):")
+	mcpLine := wiringSection(t, wiring, "MCP in buildRouter, after usersApp.RegisterTools(mcpServer):")
 	path := filepath.Join(projectDir, "cmd", "server", "host_setup.go")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1205,27 +1218,19 @@ func patchHostForInvoices(t *testing.T, ctx context.Context, projectDir, moduleP
 	}{
 		{
 			old: "\t\"" + modulePath + "/internal/users\"\n",
-			new: "\t\"" + modulePath + "/internal/invoices\"\n\t\"" + modulePath + "/internal/users\"\n",
+			new: "\t" + importLine + "\n\t\"" + modulePath + "/internal/users\"\n",
 		},
 		{
 			old: "\tservices.Access.SetAccounts(usersApp.Accounts())\n",
-			new: "\tservices.Access.SetAccounts(usersApp.Accounts())\n\n\tinvoicesApp, err := invoices.New(h.pool, invoices.Config{\n\t\tCredentials: identity.BrowserAndAPICredentials(services.Browser, services.Access),\n\t})\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"create invoices app: %w\", err)\n\t}\n",
+			new: "\tservices.Access.SetAccounts(usersApp.Accounts())\n\n" + indentBlock(construction, "\t") + "\n",
 		},
 		{
 			old: "\tusersApp.Routes(router)\n",
-			new: "\tusersApp.Routes(router)\n\tinvoicesApp.Routes(router)\n",
-		},
-		{
-			old: "\tif err := h.mountMCP(router, usersApp, mcpMetrics); err != nil {\n",
-			new: "\tif err := h.mountMCP(router, usersApp, invoicesApp, mcpMetrics); err != nil {\n",
-		},
-		{
-			old: "\trouter chi.Router,\n\tusersApp *users.App,\n\tmcpMetrics *telemetry.MCPMetrics,\n) error {\n",
-			new: "\trouter chi.Router,\n\tusersApp *users.App,\n\tinvoicesApp *invoices.App,\n\tmcpMetrics *telemetry.MCPMetrics,\n) error {\n",
+			new: "\tusersApp.Routes(router)\n\t" + httpLine + "\n",
 		},
 		{
 			old: "\tusersApp.RegisterTools(mcpServer)\n",
-			new: "\tusersApp.RegisterTools(mcpServer)\n\tinvoicesApp.RegisterTools(mcpServer)\n",
+			new: "\tusersApp.RegisterTools(mcpServer)\n\t" + mcpLine + "\n",
 		},
 	}
 	for _, replacement := range replacements {
@@ -1238,4 +1243,332 @@ func patchHostForInvoices(t *testing.T, ctx context.Context, projectDir, moduleP
 		t.Fatalf("write wired host_setup.go: %v", err)
 	}
 	runTestCommand(t, ctx, projectDir, baseEnv, "go", "fmt", "./cmd/server")
+}
+
+func wiringSection(t *testing.T, wiring, heading string) string {
+	t.Helper()
+	lines := strings.Split(wiring, "\n")
+	for index, line := range lines {
+		if line != heading {
+			continue
+		}
+		var block []string
+		for _, codeLine := range lines[index+1:] {
+			if strings.TrimSpace(codeLine) == "" {
+				break
+			}
+			if strings.HasPrefix(codeLine, "  ") {
+				block = append(block, strings.TrimPrefix(codeLine, "  "))
+			} else {
+				block = append(block, codeLine)
+			}
+		}
+		if len(block) == 0 {
+			t.Fatalf("wiring section %q was empty:\n%s", heading, wiring)
+		}
+		return strings.Join(block, "\n")
+	}
+	t.Fatalf("wiring section %q not found:\n%s", heading, wiring)
+	return ""
+}
+
+func indentBlock(block, prefix string) string {
+	lines := strings.Split(block, "\n")
+	for index, line := range lines {
+		if line != "" {
+			lines[index] = prefix + line
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func TestMigrationReadinessAndMigrationPackageContract(t *testing.T) {
+	if os.Getenv("FRAMEWORK_TEST_STARTER") != "1" {
+		t.Skip("FRAMEWORK_TEST_STARTER is not set; run make test-starter")
+	}
+	adminDSN := os.Getenv("FRAMEWORK_TEST_DATABASE_URL")
+	if adminDSN == "" {
+		if os.Getenv("FRAMEWORK_REQUIRE_POSTGRES") == "1" {
+			t.Fatal("FRAMEWORK_TEST_DATABASE_URL is required when FRAMEWORK_REQUIRE_POSTGRES=1")
+		}
+		t.Skip("FRAMEWORK_TEST_DATABASE_URL is not set; run make test-starter")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repository root: %v", err)
+	}
+	proxyDir := t.TempDir()
+	candidateVersion := "v0.1.0-test." + randomSuffix(t)
+	writeCandidateProxy(t, repoRoot, proxyDir, candidateVersion)
+	proxyChain, err := localProxyChain(proxyDir)
+	if err != nil {
+		t.Fatalf("build local proxy chain: %v", err)
+	}
+	baseEnv := starterTestEnv(proxyChain, nil)
+	candidatePath := filepath.Join(t.TempDir(), "framework")
+	runTestCommand(t, ctx, repoRoot, commandEnv(map[string]string{"GOWORK": "off"}), "go", "build", "-o", candidatePath, "./cmd/framework")
+
+	// Standalone blank orders app gets a helper requiring only its allocated
+	// migration version and no unrelated tables.
+	ordersDir, err := os.MkdirTemp("", "framework-orders-standalone-")
+	if err != nil {
+		t.Fatalf("create orders directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(ordersDir) })
+	runTestCommand(t, ctx, ordersDir, baseEnv, "go", "mod", "init", "example.com/orders")
+	runTestCommand(t, ctx, ordersDir, baseEnv, candidatePath, "startapp", "orders")
+	ordersHelper, err := os.ReadFile(filepath.Join(ordersDir, "internal", "db", "migrations", "migrations.go"))
+	if err != nil {
+		t.Fatalf("read orders migration helper: %v", err)
+	}
+	if !strings.Contains(string(ordersHelper), "const RequiredVersion int64 = 1") {
+		t.Fatalf("orders helper has wrong required version:\n%s", ordersHelper)
+	}
+	if strings.Contains(string(ordersHelper), "profiles") || strings.Contains(string(ordersHelper), "sessions") {
+		t.Fatalf("orders helper inherited users table requirements:\n%s", ordersHelper)
+	}
+	writeCheckMigrationsCommand(t, ordersDir, "example.com/orders")
+	ordersDSN := createScratchDatabase(t, ctx, adminDSN, "orders")
+	ordersEnv := starterTestEnv(proxyChain, map[string]string{"DATABASE_URL": ordersDSN})
+	if output, err := runTestCommandOutputErr(t, ctx, ordersDir, ordersEnv, "go", "run", "./cmd/checkmigrations", "ready"); err == nil {
+		t.Fatalf("orders readiness passed before migrating:\n%s", output)
+	}
+	runTestCommand(t, ctx, ordersDir, ordersEnv, "go", "run", "./cmd/checkmigrations", "up")
+	if output := runTestCommandOutput(t, ctx, ordersDir, ordersEnv, "go", "run", "./cmd/checkmigrations", "ready"); !strings.Contains(output, "ready") {
+		t.Fatalf("orders readiness after migrate = %q", output)
+	}
+
+	// Adding users after an existing version 6 derives version 11 and all
+	// users table requirements.
+	existingDir, err := os.MkdirTemp("", "framework-existing6-")
+	if err != nil {
+		t.Fatalf("create existing6 directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(existingDir) })
+	runTestCommand(t, ctx, existingDir, baseEnv, "go", "mod", "init", "example.com/existing6")
+	existingMigrations := filepath.Join(existingDir, "internal", "db", "migrations")
+	if err := os.MkdirAll(existingMigrations, 0o755); err != nil {
+		t.Fatalf("create existing6 migrations dir: %v", err)
+	}
+	existingMigration := `-- +goose Up
+CREATE TABLE legacy_notes (
+    id serial PRIMARY KEY,
+    body text NOT NULL
+);
+
+-- +goose Down
+DROP TABLE legacy_notes;
+`
+	if err := os.WriteFile(filepath.Join(existingMigrations, "00006_existing.sql"), []byte(existingMigration), 0o644); err != nil {
+		t.Fatalf("write existing version 6 migration: %v", err)
+	}
+	runTestCommand(t, ctx, existingDir, baseEnv, candidatePath, "add", "users")
+	existingHelper, err := os.ReadFile(filepath.Join(existingMigrations, "migrations.go"))
+	if err != nil {
+		t.Fatalf("read existing6 migration helper: %v", err)
+	}
+	for _, want := range []string{
+		"const RequiredVersion int64 = 11",
+		"to_regclass('profiles') IS NOT NULL",
+		"to_regclass('identity_bindings') IS NOT NULL",
+		"to_regclass('sessions') IS NOT NULL",
+		"to_regclass('outbox_events') IS NOT NULL",
+		"to_regclass('progress') IS NOT NULL",
+	} {
+		if !strings.Contains(string(existingHelper), want) {
+			t.Errorf("existing6 helper missing %q:\n%s", want, existingHelper)
+		}
+	}
+	for _, migrationName := range []string{
+		"00007_users.sql", "00008_sessions.sql", "00009_outbox.sql",
+		"00010_progress.sql", "00011_outbox_transport_retries.sql",
+	} {
+		if _, err := os.Stat(filepath.Join(existingMigrations, migrationName)); err != nil {
+			t.Errorf("existing6 missing allocated migration %s: %v", migrationName, err)
+		}
+	}
+	writeCheckMigrationsCommand(t, existingDir, "example.com/existing6")
+	existingDSN := createScratchDatabase(t, ctx, adminDSN, "existing6")
+	existingEnv := starterTestEnv(proxyChain, map[string]string{"DATABASE_URL": existingDSN})
+	if output, err := runTestCommandOutputErr(t, ctx, existingDir, existingEnv, "go", "run", "./cmd/checkmigrations", "ready"); err == nil {
+		t.Fatalf("existing6 readiness passed before migrating:\n%s", output)
+	}
+	runTestCommand(t, ctx, existingDir, existingEnv, "go", "run", "./cmd/checkmigrations", "up")
+	runTestCommand(t, ctx, existingDir, existingEnv, "go", "run", "./cmd/checkmigrations", "ready")
+	conn, err := pgx.Connect(ctx, existingDSN)
+	if err != nil {
+		t.Fatalf("connect existing6 database: %v", err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	var version int64
+	if err := conn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
+		t.Fatalf("read existing6 schema version: %v", err)
+	}
+	if version != 11 {
+		t.Fatalf("existing6 schema version = %d, want 11", version)
+	}
+	var legacyExists bool
+	if err := conn.QueryRow(ctx, "SELECT to_regclass('legacy_notes') IS NOT NULL").Scan(&legacyExists); err != nil {
+		t.Fatalf("check legacy table: %v", err)
+	}
+	if !legacyExists {
+		t.Fatal("existing version 6 migration was not applied")
+	}
+
+	// An incompatible package is rejected before modifying anything.
+	incompatibleDir, err := os.MkdirTemp("", "framework-incompatible-")
+	if err != nil {
+		t.Fatalf("create incompatible directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(incompatibleDir) })
+	runTestCommand(t, ctx, incompatibleDir, baseEnv, "go", "mod", "init", "example.com/incompatible")
+	incompatibleMigrations := filepath.Join(incompatibleDir, "internal", "db", "migrations")
+	if err := os.MkdirAll(incompatibleMigrations, 0o755); err != nil {
+		t.Fatalf("create incompatible migrations dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(incompatibleMigrations, "migrations.go"), []byte("package migrations\n"), 0o644); err != nil {
+		t.Fatalf("write incompatible migration helper: %v", err)
+	}
+	incompatibleBefore := snapshotProjectFiles(t, incompatibleDir)
+	for _, command := range [][]string{{"add", "users"}, {"startapp", "orders"}} {
+		output, err := runTestCommandOutputErr(t, ctx, incompatibleDir, baseEnv, candidatePath, command...)
+		if err == nil {
+			t.Fatalf("%v succeeded with incompatible migrations package:\n%s", command, output)
+		}
+		if !strings.Contains(output, "missing required exports") {
+			t.Fatalf("%v error did not explain incompatible package:\n%s", command, output)
+		}
+		assertProjectSnapshotEqual(t, incompatibleBefore, snapshotProjectFiles(t, incompatibleDir), "incompatible "+strings.Join(command, " "))
+	}
+
+	// A compatible helper in another filename is preserved and compiles the
+	// generated app tests.
+	compatibleDir, err := os.MkdirTemp("", "framework-compatible-")
+	if err != nil {
+		t.Fatalf("create compatible directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(compatibleDir) })
+	runTestCommand(t, ctx, compatibleDir, baseEnv, "go", "mod", "init", "example.com/compatible")
+	compatibleMigrations := filepath.Join(compatibleDir, "internal", "db", "migrations")
+	if err := os.MkdirAll(compatibleMigrations, 0o755); err != nil {
+		t.Fatalf("create compatible migrations dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(compatibleMigrations, "00001_existing.sql"), []byte("-- +goose Up\nSELECT 1;\n\n-- +goose Down\nSELECT 1;\n"), 0o644); err != nil {
+		t.Fatalf("write compatible existing migration: %v", err)
+	}
+	compatibleHelper := `package migrations
+
+import (
+	"context"
+	"embed"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"example.com/you/framework/postgres"
+)
+
+//go:embed *.sql
+var Files embed.FS
+
+func Up(ctx context.Context, pool *pgxpool.Pool) error {
+	return postgres.Migrate(ctx, pool, Files)
+}
+
+func Ready(context.Context, *pgxpool.Pool) error {
+	return nil
+}
+`
+	helperPath := filepath.Join(compatibleMigrations, "helper.go")
+	if err := os.WriteFile(helperPath, []byte(compatibleHelper), 0o644); err != nil {
+		t.Fatalf("write compatible migration helper: %v", err)
+	}
+	runTestCommand(t, ctx, compatibleDir, baseEnv, candidatePath, "add", "users")
+	if _, err := os.Stat(filepath.Join(compatibleMigrations, "migrations.go")); !os.IsNotExist(err) {
+		t.Fatalf("add users replaced compatible helper with migrations.go: %v", err)
+	}
+	helperAfter, err := os.ReadFile(helperPath)
+	if err != nil {
+		t.Fatalf("read compatible helper after add users: %v", err)
+	}
+	if string(helperAfter) != compatibleHelper {
+		t.Fatal("compatible helper in another file was modified")
+	}
+	runTestCommand(t, ctx, compatibleDir, baseEnv, "go", "test", "-run", "^$", "./...")
+}
+
+func createScratchDatabase(t *testing.T, ctx context.Context, adminDSN, prefix string) string {
+	t.Helper()
+	adminConn, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatalf("connect admin database: %v", err)
+	}
+	t.Cleanup(func() { _ = adminConn.Close(context.Background()) })
+	name := prefix + "_" + randomSuffix(t)
+	if _, err := adminConn.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil {
+		t.Fatalf("create scratch database: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminConn.Exec(context.Background(),
+			"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+			name)
+		_, _ = adminConn.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize())
+	})
+	parsed, err := url.Parse(adminDSN)
+	if err != nil {
+		t.Fatalf("parse admin DSN: %v", err)
+	}
+	parsed.Path = "/" + name
+	return parsed.String()
+}
+
+func writeCheckMigrationsCommand(t *testing.T, projectDir, modulePath string) {
+	t.Helper()
+	path := filepath.Join(projectDir, "cmd", "checkmigrations", "main.go")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("create checkmigrations dir: %v", err)
+	}
+	code := `package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"` + modulePath + `/internal/db/migrations"
+	"example.com/you/framework/postgres"
+)
+
+func main() {
+	ctx := context.Background()
+	pool, err := postgres.Open(ctx, postgres.Config{URL: os.Getenv("DATABASE_URL")})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer pool.Close()
+	switch len(os.Args) {
+	case 2:
+		switch os.Args[1] {
+		case "up":
+			err = migrations.Up(ctx, pool)
+		case "ready":
+			err = migrations.Ready(ctx, pool)
+		default:
+			err = fmt.Errorf("unknown command")
+		}
+	default:
+		err = fmt.Errorf("usage: checkmigrations up|ready")
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println("ready")
+}
+`
+	if err := os.WriteFile(path, []byte(code), 0o644); err != nil {
+		t.Fatalf("write checkmigrations command: %v", err)
+	}
 }

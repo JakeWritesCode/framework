@@ -13,6 +13,7 @@ import (
 
 	"example.com/you/framework/outbox"
 	"example.com/you/framework/postgres"
+	"example.com/you/framework/rabbit"
 	"example.com/you/framework/telemetry"
 )
 
@@ -31,9 +32,10 @@ type Config struct {
 
 // RabbitConfig configures the optional RabbitMQ publisher.
 type RabbitConfig struct {
-	URL            string
-	Exchange       string
-	ExpectedQueues []string
+	URL              string
+	Exchange         string
+	ExpectedQueues   []string
+	ExpectedBindings []rabbit.Binding
 }
 
 // HTTPConfig configures the public HTTP listener and shutdown deadline.
@@ -190,6 +192,10 @@ func Load(getenv func(string) string) (Config, error) {
 		scopes = []string{"openid", "profile"}
 	}
 
+	rabbitBindings, err := rabbit.ParseBindings(getenv("RABBIT_EXPECTED_BINDINGS"))
+	if err != nil {
+		return Config{}, fmt.Errorf("config: parse RABBIT_EXPECTED_BINDINGS: %w", err)
+	}
 	return Config{
 		Database: database,
 		HTTP: HTTPConfig{
@@ -223,9 +229,10 @@ func Load(getenv func(string) string) (Config, error) {
 		},
 		Outbox: outboxConfig,
 		Rabbit: RabbitConfig{
-			URL:            strings.TrimSpace(getenv("RABBIT_URL")),
-			Exchange:       strings.TrimSpace(getenv("RABBIT_EXCHANGE")),
-			ExpectedQueues: splitCSV(getenv("RABBIT_EXPECTED_QUEUES")),
+			URL:              strings.TrimSpace(getenv("RABBIT_URL")),
+			Exchange:         strings.TrimSpace(getenv("RABBIT_EXCHANGE")),
+			ExpectedQueues:   splitCSV(getenv("RABBIT_EXPECTED_QUEUES")),
+			ExpectedBindings: rabbitBindings,
 		},
 		Log: telemetry.LoggerConfig{
 			Level:       level,

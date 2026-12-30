@@ -16,7 +16,6 @@ import (
 	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress/api"
-	"example.com/you/framework/problem"
 )
 
 // Config configures the users HTTP ingress middleware.
@@ -115,11 +114,9 @@ func authorizeCredential(actor identity.Actor, input *openapi3filter.Authenticat
 	}
 }
 
-// Routes mounts the users API on the host router.
+// Routes mounts the users API on the host router without replacing the
+// host's shared NotFound or MethodNotAllowed handlers.
 func (h *HTTP) Routes(router chi.Router) {
-	router.NotFound(h.writeNotFound)
-	router.MethodNotAllowed(h.methodNotAllowed(router))
-
 	strict := api.NewStrictHandlerWithOptions(h, nil, api.StrictHTTPServerOptions{
 		RequestErrorHandlerFunc:  h.writeBadRequest,
 		ResponseErrorHandlerFunc: h.writeError,
@@ -188,35 +185,4 @@ func toAPIProfile(profile domain.Profile) api.Profile {
 		result.Name = &name
 	}
 	return result
-}
-
-func (h *HTTP) methodNotAllowed(router chi.Router) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if allowed := allowedMethods(router, r.URL.Path); len(allowed) > 0 {
-			w.Header().Set("Allow", strings.Join(allowed, ", "))
-		}
-		h.writeProblem(
-			w,
-			r,
-			problem.New(http.StatusMethodNotAllowed, "The request method is not allowed."))
-	}
-}
-
-func allowedMethods(router chi.Router, path string) []string {
-	methods := []string{
-		http.MethodGet,
-		http.MethodHead,
-		http.MethodPost,
-		http.MethodPut,
-		http.MethodPatch,
-		http.MethodDelete,
-		http.MethodOptions,
-	}
-	allowed := make([]string, 0, len(methods))
-	for _, method := range methods {
-		if router.Match(chi.NewRouteContext(), method, path) {
-			allowed = append(allowed, method)
-		}
-	}
-	return allowed
 }

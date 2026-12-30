@@ -19,6 +19,7 @@ import "embed"
 //go:embed starter/internal/db/migrations/00002_sessions.sql
 //go:embed starter/internal/db/migrations/00003_outbox.sql
 //go:embed starter/internal/db/migrations/00004_progress.sql
+//go:embed starter/internal/db/migrations/00005_outbox_transport_retries.sql
 //go:embed starter/internal/db/migrations/migrations.go
 //go:embed starter/internal/progress/app.go
 //go:embed starter/internal/progress/delivery_test.go
@@ -60,6 +61,7 @@ var starterManifest = []string{
 	"starter/internal/db/migrations/00002_sessions.sql",
 	"starter/internal/db/migrations/00003_outbox.sql",
 	"starter/internal/db/migrations/00004_progress.sql",
+	"starter/internal/db/migrations/00005_outbox_transport_retries.sql",
 	"starter/internal/db/migrations/migrations.go",
 	"starter/internal/progress/app.go",
 	"starter/internal/progress/delivery_test.go",

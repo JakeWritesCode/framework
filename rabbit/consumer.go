@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -15,17 +16,28 @@ import (
 
 const retryHeader = "x-retry-attempt"
 
+const (
+	reconnectBaseDelay = 50 * time.Millisecond
+	reconnectMaxDelay  = 2 * time.Second
+)
+
+var (
+	errConsumerShutdown = errors.New("rabbit: consumer shutting down")
+	errSessionBroken    = errors.New("rabbit: consumer session broken")
+)
+
 // Handler processes one decoded outbox envelope. Returning an error schedules
 // a bounded retry and eventually dead-letters the message.
 type Handler func(ctx context.Context, envelope outbox.Envelope) error
 
 // Consumer receives events from one durable queue with bounded retries and a
-// dead-letter queue.
+// dead-letter queue. Broken sessions are rebuilt with backoff.
 type Consumer struct {
 	cfg          ConsumerConfig
 	handler      Handler
 	mu           sync.Mutex
 	conn         *amqp.Connection
+	raw          net.Conn
 	consumeCh    *amqp.Channel
 	retryCh      *amqp.Channel
 	retryReturns chan amqp.Return
@@ -61,14 +73,19 @@ func NewConsumer(ctx context.Context, cfg ConsumerConfig, handler Handler) (*Con
 }
 
 func (c *Consumer) connect(ctx context.Context) error {
-	conn, err := dial(ctx, c.cfg.Config)
+	conn, raw, err := dial(ctx, c.cfg.Config)
 	if err != nil {
 		return err
+	}
+	stopWatch := watchConnection(ctx, raw)
+	defer stopWatch()
+	if raw != nil {
+		_ = raw.SetDeadline(boundDeadline(ctx, c.cfg.ConnectTimeout))
 	}
 	success := false
 	defer func() {
 		if !success {
-			_ = conn.Close()
+			closeBrokerConnection(conn, raw, c.cfg.ConnectTimeout)
 		}
 	}()
 	consumeCh, err := conn.Channel()
@@ -93,11 +110,21 @@ func (c *Consumer) connect(ctx context.Context) error {
 		return fmt.Errorf("rabbit: enable retry confirms: %w", err)
 	}
 	retryReturns := retryCh.NotifyReturn(make(chan amqp.Return, 8))
+	if raw != nil {
+		_ = raw.SetDeadline(time.Time{})
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("rabbit: consumer is closed")
+	}
 	c.conn = conn
+	c.raw = raw
 	c.consumeCh = consumeCh
 	c.retryCh = retryCh
 	c.retryReturns = retryReturns
 	c.deliveries = deliveries
+	c.mu.Unlock()
 	success = true
 	return nil
 }
@@ -160,29 +187,118 @@ func (c *Consumer) DeadLetterQueue() string { return c.dlq }
 // RetryQueue returns the durable retry queue name.
 func (c *Consumer) RetryQueue() string { return c.retryQueue }
 
-// Run processes deliveries until ctx is cancelled or the delivery channel
-// closes. The consumer is closed before Run returns.
+// Run processes deliveries until ctx is cancelled or the consumer is closed.
+// A broken session is closed, leaving unacknowledged deliveries for RabbitMQ
+// to requeue, then rebuilt with bounded backoff.
 func (c *Consumer) Run(ctx context.Context) error {
 	defer func() {
 		_ = c.Close()
 	}()
+	backoff := reconnectBaseDelay
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		c.mu.Lock()
+		deliveries := c.deliveries
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return nil
+		}
+		if deliveries == nil {
+			if err := c.reconnect(ctx, &backoff); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case delivery, ok := <-c.deliveries:
+		case delivery, ok := <-deliveries:
 			if !ok {
 				if ctx.Err() != nil {
 					return nil
 				}
-				return errors.New("rabbit: delivery channel closed")
+				c.closeSession()
+				if err := waitBackoff(ctx, &backoff); err != nil {
+					return nil
+				}
+				continue
 			}
-			c.process(ctx, delivery)
+			err := c.process(ctx, delivery)
+			if err != nil {
+				if errors.Is(err, errConsumerShutdown) || ctx.Err() != nil {
+					return nil
+				}
+				c.closeSession()
+				if waitErr := waitBackoff(ctx, &backoff); waitErr != nil {
+					return nil
+				}
+				continue
+			}
+			backoff = reconnectBaseDelay
 		}
 	}
 }
 
-func (c *Consumer) process(ctx context.Context, delivery amqp.Delivery) {
+func (c *Consumer) reconnect(ctx context.Context, backoff *time.Duration) error {
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := c.connect(ctx)
+		if err == nil {
+			*backoff = reconnectBaseDelay
+			return nil
+		}
+		if waitErr := waitBackoff(ctx, backoff); waitErr != nil {
+			return waitErr
+		}
+	}
+}
+
+func waitBackoff(ctx context.Context, backoff *time.Duration) error {
+	timer := time.NewTimer(*backoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+	}
+	*backoff *= 2
+	if *backoff > reconnectMaxDelay {
+		*backoff = reconnectMaxDelay
+	}
+	return nil
+}
+
+func (c *Consumer) detachSession() (*amqp.Connection, net.Conn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	conn := c.conn
+	raw := c.raw
+	c.conn = nil
+	c.raw = nil
+	c.consumeCh = nil
+	c.retryCh = nil
+	c.retryReturns = nil
+	c.deliveries = nil
+	return conn, raw
+}
+
+func (c *Consumer) closeSession() {
+	conn, raw := c.detachSession()
+	closeBrokerConnection(conn, raw, c.cfg.ConnectTimeout)
+}
+
+func (c *Consumer) process(ctx context.Context, delivery amqp.Delivery) error {
+	if ctx.Err() != nil {
+		return errConsumerShutdown
+	}
 	start := time.Now()
 	attempt := retryAttempt(delivery.Headers) + 1
 	handlerCtx, cancel := context.WithTimeout(ctx, c.cfg.HandlerTimeout)
@@ -198,6 +314,7 @@ func (c *Consumer) process(ctx context.Context, delivery amqp.Delivery) {
 			errorClass = "handler_failed"
 		}
 	}
+	parentCanceled := ctx.Err() != nil
 	cancel()
 	duration := time.Since(start)
 
@@ -205,22 +322,27 @@ func (c *Consumer) process(ctx context.Context, delivery amqp.Delivery) {
 		if ackErr := delivery.Ack(false); ackErr != nil {
 			c.observeConsume("ack_failed", duration)
 			c.logDelivery(delivery, envelope, attempt, "error", "ack_failed", duration)
-			return
+			return errSessionBroken
 		}
 		c.observeConsume("ack", duration)
 		c.logDelivery(delivery, envelope, attempt, "ok", "", duration)
-		return
+		return nil
+	}
+	if parentCanceled {
+		c.observeConsume("shutdown", duration)
+		c.logDelivery(delivery, envelope, attempt, "error", "shutdown", duration)
+		return errConsumerShutdown
 	}
 
 	if attempt >= c.cfg.MaxAttempts {
 		if nackErr := delivery.Nack(false, false); nackErr != nil {
 			c.observeConsume("dead_letter_failed", duration)
 			c.logDelivery(delivery, envelope, attempt, "error", "dead_letter_failed", duration)
-			return
+			return errSessionBroken
 		}
 		c.observeConsume("dead_letter", duration)
 		c.logDelivery(delivery, envelope, attempt, "error", errorClass, duration)
-		return
+		return nil
 	}
 
 	headers := amqp.Table{}
@@ -239,30 +361,37 @@ func (c *Consumer) process(ctx context.Context, delivery amqp.Delivery) {
 	if delivery.ContentType != "" {
 		message.ContentType = delivery.ContentType
 	}
+	c.mu.Lock()
+	retryCh := c.retryCh
+	retryReturns := c.retryReturns
+	raw := c.raw
+	c.mu.Unlock()
 	publishCtx, publishCancel := context.WithTimeout(ctx, c.cfg.HandlerTimeout)
 	_, publishErr := publishConfirmed(
 		publishCtx,
-		c.retryCh,
-		c.retryReturns,
+		raw,
+		retryCh,
+		retryReturns,
 		"",
 		c.retryQueue,
 		true,
+		c.cfg.ConnectTimeout,
 		message,
 	)
 	publishCancel()
 	if publishErr != nil {
-		_ = delivery.Nack(false, true)
 		c.observeConsume("retry_error", duration)
 		c.logDelivery(delivery, envelope, attempt, "error", "retry_publish_failed", duration)
-		return
+		return errSessionBroken
 	}
 	if ackErr := delivery.Ack(false); ackErr != nil {
 		c.observeConsume("ack_failed", duration)
 		c.logDelivery(delivery, envelope, attempt, "error", "ack_failed", duration)
-		return
+		return errSessionBroken
 	}
 	c.observeConsume("retry", duration)
 	c.logDelivery(delivery, envelope, attempt, "error", errorClass, duration)
+	return nil
 }
 
 func decodeEnvelope(body []byte) (outbox.Envelope, error) {
@@ -356,22 +485,23 @@ func (c *Consumer) logDelivery(
 	c.cfg.Logger.Info("rabbit message delivery completed", attrs...)
 }
 
-// Close closes the consumer channels and connection.
+// Close closes the consumer connection within the configured bounded timeout.
 func (c *Consumer) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return nil
 	}
 	c.closed = true
-	if c.retryCh != nil && !c.retryCh.IsClosed() {
-		_ = c.retryCh.Close()
-	}
-	if c.consumeCh != nil && !c.consumeCh.IsClosed() {
-		_ = c.consumeCh.Close()
-	}
-	if c.conn != nil && !c.conn.IsClosed() {
-		_ = c.conn.Close()
-	}
+	conn := c.conn
+	raw := c.raw
+	c.conn = nil
+	c.raw = nil
+	c.consumeCh = nil
+	c.retryCh = nil
+	c.retryReturns = nil
+	c.deliveries = nil
+	c.mu.Unlock()
+	closeBrokerConnection(conn, raw, c.cfg.ConnectTimeout)
 	return nil
 }

@@ -183,6 +183,7 @@ func TestPlanAddUsersAllocatesNextMigrationNumbersAndSkipsHostFiles(t *testing.T
 		"internal/db/migrations/00003_sessions.sql",
 		"internal/db/migrations/00004_outbox.sql",
 		"internal/db/migrations/00005_progress.sql",
+		"internal/db/migrations/00006_outbox_transport_retries.sql",
 	}
 	if len(migrations) != len(wantMigrations) {
 		t.Fatalf("migrations = %+v, want %d entries", migrations, len(wantMigrations))
@@ -242,8 +243,11 @@ func TestPlanAddUsersUsesFirstNumbersWhenProjectHasNoMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan add users: %v", err)
 	}
-	if len(migrations) != 4 || migrations[0].Target != "internal/db/migrations/00001_users.sql" {
+	if len(migrations) != 5 || migrations[0].Target != "internal/db/migrations/00001_users.sql" {
 		t.Fatalf("migrations = %+v, want starting at 00001_users.sql", migrations)
+	}
+	if err := applyMigrationPackage(root, "example.com/fresh", files, int64(len(migrations)), starterUsersRequiredTables); err != nil {
+		t.Fatalf("apply migration package: %v", err)
 	}
 	if _, ok := files["internal/db/migrations/migrations.go"]; !ok {
 		t.Error("fresh project should receive migrations.go")
@@ -356,7 +360,8 @@ func TestRenderAppTemplateProducesBlankEditableApp(t *testing.T) {
 	wiring := startAppWiring("example.com/garden", "invoices", "internal/db/migrations/00005_invoices.sql")
 	for _, want := range []string{
 		`"example.com/garden/internal/invoices"`,
-		`invoicesApp, err := invoices.New(pool, invoices.Config{`,
+		`invoicesApp, err := invoices.New(h.pool, invoices.Config{`,
+		`return nil, fmt.Errorf("create invoices app: %w", err)`,
 		"invoicesApp.Routes(router)",
 		"invoicesApp.RegisterTools(mcpServer)",
 		"internal/db/migrations/00005_invoices.sql",
@@ -387,10 +392,225 @@ func TestValidateAppName(t *testing.T) {
 		"type",
 		"package",
 		"main",
+		"vendor",
+		"internal",
+		"testdata",
 		"invoices.v2",
 	} {
 		if err := validateAppName(invalid); err == nil {
 			t.Errorf("validateAppName(%q) = nil, want error", invalid)
 		}
 	}
+}
+
+func TestEnsureEnvIgnoredPreservesRulesAndIsIdempotent(t *testing.T) {
+	root := t.TempDir()
+	if err := ensureEnvIgnored(root); err != nil {
+		t.Fatalf("create .gitignore: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+	if err != nil {
+		t.Fatalf("read created .gitignore: %v", err)
+	}
+	if string(data) != ".env\n" {
+		t.Fatalf("created .gitignore = %q", data)
+	}
+	existing := "node_modules/\n# keep this rule\n.env.example\n"
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(existing), 0o644); err != nil {
+		t.Fatalf("write existing .gitignore: %v", err)
+	}
+	if err := ensureEnvIgnored(root); err != nil {
+		t.Fatalf("update .gitignore: %v", err)
+	}
+	updated, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+	if err != nil {
+		t.Fatalf("read updated .gitignore: %v", err)
+	}
+	if string(updated) != existing+".env\n" {
+		t.Fatalf("updated .gitignore = %q, want preserved rules plus .env", updated)
+	}
+	if err := ensureEnvIgnored(root); err != nil {
+		t.Fatalf("second update .gitignore: %v", err)
+	}
+	again, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+	if err != nil {
+		t.Fatalf("read .gitignore again: %v", err)
+	}
+	if string(again) != string(updated) {
+		t.Fatalf(".gitignore changed on second call: %q", again)
+	}
+}
+
+func TestInspectExistingMigrationsRejectsDuplicateVersionsAcrossPaddingAndSuffix(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"00001_notes.sql", "1_other.sql"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("-- +goose Up\nSELECT 1;\n"), 0o644); err != nil {
+			t.Fatalf("write migration %s: %v", name, err)
+		}
+	}
+	if _, err := inspectExistingMigrations(root); err == nil || !strings.Contains(err.Error(), "duplicate migration versions") {
+		t.Fatalf("duplicate migration error = %v", err)
+	}
+	if _, _, err := nextMigrationNumber(root); err == nil || !strings.Contains(err.Error(), "duplicate migration versions") {
+		t.Fatalf("nextMigrationNumber duplicate error = %v", err)
+	}
+}
+
+func TestInitRejectsExistingNumberedMigrationSequenceWithoutChanges(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/existing\n\ngo 1.26.12\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	migrationDir := filepath.Join(root, "internal", "db", "migrations")
+	if err := os.MkdirAll(migrationDir, 0o755); err != nil {
+		t.Fatalf("create migration dir: %v", err)
+	}
+	migrationPath := filepath.Join(migrationDir, "00001_notes.sql")
+	if err := os.WriteFile(migrationPath, []byte("-- +goose Up\nSELECT 1;\n"), 0o644); err != nil {
+		t.Fatalf("write existing migration: %v", err)
+	}
+	before := snapshotProjectFiles(t, root)
+	err := Init(context.Background(), root)
+	if err == nil {
+		t.Fatal("Init accepted an existing numbered migration sequence")
+	}
+	if !strings.Contains(err.Error(), "use go tool framework add users") {
+		t.Fatalf("Init migration conflict error = %v", err)
+	}
+	assertProjectSnapshotEqual(t, before, snapshotProjectFiles(t, root), "init migration conflict")
+}
+
+func TestMigrationPackageInspectionAndAdapter(t *testing.T) {
+	incompatible := t.TempDir()
+	dir := filepath.Join(incompatible, "internal", "db", "migrations")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("create migrations dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "migrations.go"), []byte("package migrations\n"), 0o644); err != nil {
+		t.Fatalf("write incompatible helper: %v", err)
+	}
+	state, err := inspectMigrationPackage(incompatible)
+	if err != nil {
+		t.Fatalf("inspect incompatible package: %v", err)
+	}
+	if state.compatible || len(state.missing) != 3 {
+		t.Fatalf("incompatible package state = %+v, want missing Files, Up, Ready", state)
+	}
+	files := map[string][]byte{}
+	if err := applyMigrationPackage(incompatible, "example.com/incompatible", files, 3, nil); err == nil {
+		t.Fatal("applyMigrationPackage accepted incompatible package")
+	}
+	if len(files) != 0 {
+		t.Fatalf("incompatible package caused files: %v", files)
+	}
+
+	compatible := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(compatible, "internal", "db", "migrations"), 0o755); err != nil {
+		t.Fatalf("create compatible migrations dir: %v", err)
+	}
+	helper := `package migrations
+
+import "embed"
+
+//go:embed *.sql
+var Files embed.FS
+
+func Up(ctx context.Context, pool *pgxpool.Pool) error { return nil }
+func Ready(ctx context.Context, pool *pgxpool.Pool) error { return nil }
+`
+	if err := os.WriteFile(filepath.Join(compatible, "internal", "db", "migrations", "helper.go"), []byte(helper), 0o644); err != nil {
+		t.Fatalf("write compatible helper: %v", err)
+	}
+	state, err = inspectMigrationPackage(compatible)
+	if err != nil {
+		t.Fatalf("inspect compatible package: %v", err)
+	}
+	if !state.compatible || len(state.missing) != 0 {
+		t.Fatalf("compatible package state = %+v", state)
+	}
+	compatibleFiles := map[string][]byte{}
+	if err := applyMigrationPackage(compatible, "example.com/compatible", compatibleFiles, 4, starterUsersRequiredTables); err != nil {
+		t.Fatalf("applyMigrationPackage compatible: %v", err)
+	}
+	if _, generated := compatibleFiles["internal/db/migrations/migrations.go"]; generated {
+		t.Fatal("compatible helper in another file must not be replaced")
+	}
+
+	fresh := t.TempDir()
+	freshFiles := map[string][]byte{}
+	if err := applyMigrationPackage(fresh, "example.com/fresh", freshFiles, 6, []string{"profiles", "sessions"}); err != nil {
+		t.Fatalf("applyMigrationPackage fresh: %v", err)
+	}
+	generated := string(freshFiles["internal/db/migrations/migrations.go"])
+	for _, want := range []string{
+		"const RequiredVersion int64 = 6",
+		"to_regclass('goose_db_version') IS NOT NULL",
+		"to_regclass('profiles') IS NOT NULL",
+		"to_regclass('sessions') IS NOT NULL",
+		"var Files embed.FS",
+		"func Up(ctx context.Context, pool *pgxpool.Pool) error",
+		"func Ready(ctx context.Context, pool *pgxpool.Pool) error",
+	} {
+		if !strings.Contains(generated, want) {
+			t.Errorf("generated migration helper missing %q:\n%s", want, generated)
+		}
+	}
+}
+
+func TestInitRollbackRestoresExistingDirectoriesAndFiles(t *testing.T) {
+	root := t.TempDir()
+	mod := "module example.com/rollback\n\ngo 1.26.12\n\nrequire example.com/you/framework v9.9.9\n"
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(mod), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	existingDir := filepath.Join(root, "internal", "db")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatalf("create existing empty directory: %v", err)
+	}
+	ignore := "node_modules/\n"
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(ignore), 0o644); err != nil {
+		t.Fatalf("write .gitignore: %v", err)
+	}
+	beforeFiles := snapshotProjectFiles(t, root)
+	beforeDirs := snapshotProjectDirs(t, root)
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOSUMDB", "off")
+	err := Init(context.Background(), root)
+	if err == nil {
+		t.Fatal("Init succeeded despite tidy failure")
+	}
+	assertProjectSnapshotEqual(t, beforeFiles, snapshotProjectFiles(t, root), "rollback files")
+	afterDirs := snapshotProjectDirs(t, root)
+	if len(afterDirs) != len(beforeDirs) {
+		t.Fatalf("rollback directories = %v, want %v", afterDirs, beforeDirs)
+	}
+	for dir := range beforeDirs {
+		if !afterDirs[dir] {
+			t.Errorf("rollback removed existing directory %s", dir)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "internal", "db", "migrations")); !os.IsNotExist(err) {
+		t.Errorf("rollback left new migrations directory: %v", err)
+	}
+}
+
+func snapshotProjectDirs(t *testing.T, root string) map[string]bool {
+	t.Helper()
+	dirs := make(map[string]bool)
+	if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			relative, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			dirs[filepath.ToSlash(relative)] = true
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("snapshot project directories: %v", err)
+	}
+	return dirs
 }

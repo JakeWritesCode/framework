@@ -26,6 +26,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '504':
+          $ref: '#/components/responses/Timeout'
     patch:
       operationId: updateMe
       summary: Update the authenticated user's profile
@@ -64,6 +66,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '504':
+          $ref: '#/components/responses/Timeout'
     delete:
       operationId: deleteMe
       summary: Delete the authenticated user's account
@@ -80,8 +84,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '504':
+          $ref: '#/components/responses/Timeout'
 components:
   securitySchemes:
     bearerAuth:
@@ -188,6 +196,18 @@ components:
             $ref: '#/components/schemas/Problem'
     RateLimited:
       description: Too many writes were attempted
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying the write.
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Timeout:
+      description: The request exceeded its deadline
       content:
         application/problem+json:
           schema:

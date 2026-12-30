@@ -46,11 +46,136 @@ func NormalizeConfig(cfg Config) (Config, error) {
 	return cfg, nil
 }
 
+// Binding declares a required queue and the routing keys that must route to it.
+type Binding struct {
+	Queue       string
+	RoutingKeys []string
+}
+
 // PublisherConfig configures a RabbitMQ publisher.
 type PublisherConfig struct {
 	Config
+	// ExpectedQueues verifies that each queue exists before publishing.
 	ExpectedQueues []string
-	Metrics        *telemetry.RabbitMetrics
+	// ExpectedBindings verifies each queue and establishes its exchange
+	// bindings on every connection (including reconnects).
+	ExpectedBindings []Binding
+	Metrics          *telemetry.RabbitMetrics
+}
+
+// NormalizePublisherConfig validates publisher settings and bindings.
+func NormalizePublisherConfig(cfg PublisherConfig) (PublisherConfig, error) {
+	shared, err := NormalizeConfig(cfg.Config)
+	if err != nil {
+		return PublisherConfig{}, err
+	}
+	cfg.Config = shared
+	var queueOnly []string
+	bindings := append([]Binding(nil), cfg.ExpectedBindings...)
+	for _, entry := range cfg.ExpectedQueues {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, ":") {
+			parsed, parseErr := ParseBindings(entry)
+			if parseErr != nil {
+				return PublisherConfig{}, parseErr
+			}
+			bindings = append(bindings, parsed...)
+			continue
+		}
+		queueOnly = append(queueOnly, entry)
+	}
+	cfg.ExpectedQueues = normalizeQueueNames(queueOnly)
+	bindings, err = normalizeBindings(bindings)
+	if err != nil {
+		return PublisherConfig{}, err
+	}
+	cfg.ExpectedBindings = bindings
+	return cfg, nil
+}
+
+func normalizeQueueNames(queues []string) []string {
+	seen := make(map[string]struct{}, len(queues))
+	result := make([]string, 0, len(queues))
+	for _, queue := range queues {
+		queue = strings.TrimSpace(queue)
+		if queue == "" {
+			continue
+		}
+		if _, exists := seen[queue]; exists {
+			continue
+		}
+		seen[queue] = struct{}{}
+		result = append(result, queue)
+	}
+	return result
+}
+
+func normalizeBindings(bindings []Binding) ([]Binding, error) {
+	byQueue := make(map[string]int, len(bindings))
+	result := make([]Binding, 0, len(bindings))
+	for _, binding := range bindings {
+		binding.Queue = strings.TrimSpace(binding.Queue)
+		if binding.Queue == "" {
+			return nil, errors.New("rabbit: expected binding queue is required")
+		}
+		seenKeys := make(map[string]struct{}, len(binding.RoutingKeys))
+		keys := make([]string, 0, len(binding.RoutingKeys))
+		for _, key := range binding.RoutingKeys {
+			key = strings.TrimSpace(key)
+			if key == "" {
+				continue
+			}
+			if _, exists := seenKeys[key]; exists {
+				continue
+			}
+			seenKeys[key] = struct{}{}
+			keys = append(keys, key)
+		}
+		if len(keys) == 0 {
+			return nil, fmt.Errorf("rabbit: expected binding for queue %q has no routing keys", binding.Queue)
+		}
+		if index, exists := byQueue[binding.Queue]; exists {
+			result[index].RoutingKeys = append(result[index].RoutingKeys, keys...)
+			continue
+		}
+		byQueue[binding.Queue] = len(result)
+		result = append(result, Binding{Queue: binding.Queue, RoutingKeys: keys})
+	}
+	return result, nil
+}
+
+// ParseBindings parses comma-separated queue:key1|key2 binding definitions.
+func ParseBindings(raw string) ([]Binding, error) {
+	var bindings []Binding
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		queue, keysPart, ok := strings.Cut(entry, ":")
+		if !ok {
+			return nil, fmt.Errorf("rabbit: expected binding %q in queue:routing_key form", entry)
+		}
+		queue = strings.TrimSpace(queue)
+		if queue == "" {
+			return nil, fmt.Errorf("rabbit: binding %q has no queue", entry)
+		}
+		var keys []string
+		for _, key := range strings.Split(keysPart, "|") {
+			key = strings.TrimSpace(key)
+			if key != "" {
+				keys = append(keys, key)
+			}
+		}
+		if len(keys) == 0 {
+			return nil, fmt.Errorf("rabbit: binding for queue %q has no routing key", queue)
+		}
+		bindings = append(bindings, Binding{Queue: queue, RoutingKeys: keys})
+	}
+	return normalizeBindings(bindings)
 }
 
 // ConsumerConfig configures one durable consumer queue and retry policy.

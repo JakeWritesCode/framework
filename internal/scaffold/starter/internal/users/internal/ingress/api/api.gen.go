@@ -70,6 +70,9 @@ type PayloadTooLarge = Problem
 // RateLimited defines model for RateLimited.
 type RateLimited = Problem
 
+// Timeout defines model for Timeout.
+type Timeout = Problem
+
 // Unauthorized defines model for Unauthorized.
 type Unauthorized = Problem
 
@@ -303,7 +306,16 @@ type NotFoundApplicationProblemPlusJSONResponse Problem
 
 type PayloadTooLargeApplicationProblemPlusJSONResponse Problem
 
-type RateLimitedApplicationProblemPlusJSONResponse Problem
+type RateLimitedResponseHeaders struct {
+	RetryAfter *int
+}
+type RateLimitedApplicationProblemPlusJSONResponse struct {
+	Body Problem
+
+	Headers RateLimitedResponseHeaders
+}
+
+type TimeoutApplicationProblemPlusJSONResponse Problem
 
 type UnauthorizedApplicationProblemPlusJSONResponse Problem
 
@@ -372,6 +384,25 @@ func (response DeleteMe404ApplicationProblemPlusJSONResponse) VisitDeleteMeRespo
 	return err
 }
 
+type DeleteMe429ApplicationProblemPlusJSONResponse struct {
+	RateLimitedApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteMe429ApplicationProblemPlusJSONResponse) VisitDeleteMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
+	w.WriteHeader(429)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type DeleteMe500ApplicationProblemPlusJSONResponse struct {
 	InternalServerErrorApplicationProblemPlusJSONResponse
 }
@@ -384,6 +415,22 @@ func (response DeleteMe500ApplicationProblemPlusJSONResponse) VisitDeleteMeRespo
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteMe504ApplicationProblemPlusJSONResponse struct {
+	TimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteMe504ApplicationProblemPlusJSONResponse) VisitDeleteMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -469,6 +516,22 @@ func (response GetMe500ApplicationProblemPlusJSONResponse) VisitGetMeResponse(w 
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetMe504ApplicationProblemPlusJSONResponse struct {
+	TimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response GetMe504ApplicationProblemPlusJSONResponse) VisitGetMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -614,10 +677,13 @@ type UpdateMe429ApplicationProblemPlusJSONResponse struct {
 func (response UpdateMe429ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
+	if response.Headers.RetryAfter != nil {
+		w.Header().Set("Retry-After", fmt.Sprint(*response.Headers.RetryAfter))
+	}
 	w.WriteHeader(429)
 	_, err := buf.WriteTo(w)
 	return err
@@ -635,6 +701,22 @@ func (response UpdateMe500ApplicationProblemPlusJSONResponse) VisitUpdateMeRespo
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdateMe504ApplicationProblemPlusJSONResponse struct {
+	TimeoutApplicationProblemPlusJSONResponse
+}
+
+func (response UpdateMe504ApplicationProblemPlusJSONResponse) VisitUpdateMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(504)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -775,24 +857,26 @@ func (sh *strictHandler) UpdateMe(w http.ResponseWriter, r *http.Request) {
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"5FdPb+O2E/0qBH8/oIdqbSebHqpbdtsUabdpkGx6CYJiTI4t7lKkOqTiuIG+ezGkrfhfai9QJAv0JpGa",
-	"mcc3M2+oR6l83XiHLgZZPkrC0HgXML28A32Ff7YYIr8p7yK69AhNY42CaLwbNuTHFutvPwXveC+oCmvg",
-	"p/8TTmQp/zd8CjHMu2F4ma1k13WF1BgUmYbdyVJ+rFBQDitMEDXYiacatfAksvkb4+7BGi27Qr73bmKN",
-	"enGEbaMholCL8KjFzMRKgPOxQhKqAjdFBnjmaWy0RvfSCBWhRhcN2CC0F85HMSVwUYBSGIKIXsTKBOEb",
-	"pASD0Z67iOTAXiPdI/1I5OklcZ860Tp8aDAxihxeeKVaIkzZvvDxzLdOv1I9ohaEwbekUMwgJE4nCU9X",
-	"yEuYWw/6o/cfgKb4Wi0z9nou8EEh6iBilUvUTFtCLaypTWSsVxDxA7/gy1LpvajBzcWMTMQgZkgoIEas",
-	"m5gTfOOgjZUn89fLIjttY8XNkv2z7jCfhrLsxI12AkKxokG/80MyPANjUb+iWs7Q2jcLvRy3Udwbb4Gp",
-	"1r4G4wS1FoNkNwvfHPrMoNV9rzfEihBNngEaIxjLT3HeoCxliGTclI/deMNqkb9axfTz9W8X4jLvZpnp",
-	"6RITjjWQxaa7rpBLxmV52/sulgDuegs//oQqVfGSli8BnTQlfWQi1mEf8yvUdD0CIII5vxsXIjiFOyOF",
-	"CLENK1t8oilmRyba3VZ54VFyDiHKUrZk9rKVdpde+8jPUDYxOfQ6ZUbvhOOg3oVzI77RO4PdpBm5EhK0",
-	"NlwjYC9Xgk/ABiw28CwDr1fWBc6ENqGxMBf8hZgsuhOe+he1aHLI/WWWomxD5+yhasnE+TUXQoY0RiAk",
-	"VoqUIOtnaXkpWKnB33uNW4s3ZGUpqxibUA6HvDXAB6gbiwPl66E3WqVVTp3yTY62OENJCFqW8gpB7zhp",
-	"G5C+CcsDy6I3Swory0UO9lty6fnPeBDW9GFiackbf3fMPpT3nw0uOTKcs7wkl7XEcvhHwBA4o08t1Zhf",
-	"cJ4FzriJTzWXm0TeBKQgTi/PZSHvkUIuhdHgaDDikL5BB42RpXw7GA3eMgcQq8Th8P5oyOcMw2UxWYzp",
-	"qb/0nDO5P6T1Xxnk2gX4eHSyXYOsuKCUb11Ml4DsNA2Ck9HRc4LS+x2ujbhk9Ha/0dMtMlmc7Lfor0pd",
-	"Ib8bjfYb7Lr6rXaCLG/Xe+B2o9juuuJxrQBu77q7Qoa2roHmPc3P1+KCVUY8xbidpp8w7srR6B/m7RfP",
-	"2dwMu+fsvgb6r6Y/SdTe7B+mYF1qX1VtZz8r2aIA0oXnndfzfy3368OqW58UkVrsXq/w8s+mXq+1A3K6",
-	"8gP/FZfnyej7/Qb9fz4bHB2AafN3jO2Oj/fbbV3mk+EBCFf/qb4ezT14/ndd93cAAAD//w==",
+	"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",
+	"nKX5eL/dgx8Y/y1NP/gO03Xd3wEAAP//",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -14,42 +15,43 @@ import (
 )
 
 // Publisher publishes outbox envelopes to a durable topic exchange with
-// mandatory routing and publisher confirms.
+// mandatory routing and publisher confirms. Connections are established
+// lazily on publish so a broker outage does not prevent host startup.
 type Publisher struct {
 	cfg     PublisherConfig
 	mu      sync.Mutex
 	conn    *amqp.Connection
+	raw     net.Conn
 	ch      *amqp.Channel
 	returns chan amqp.Return
 	closed  bool
 }
 
-// NewPublisher connects, declares the exchange and verifies expected queues.
-func NewPublisher(ctx context.Context, cfg PublisherConfig) (*Publisher, error) {
-	shared, err := NormalizeConfig(cfg.Config)
+// NewPublisher validates configuration; it connects lazily on the first
+// publish so hosts can start while RabbitMQ is unavailable.
+func NewPublisher(_ context.Context, cfg PublisherConfig) (*Publisher, error) {
+	normalized, err := NormalizePublisherConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
-	cfg.Config = shared
-	publisher := &Publisher{cfg: cfg}
-	publisher.mu.Lock()
-	defer publisher.mu.Unlock()
-	if err := publisher.connectLocked(ctx); err != nil {
-		return nil, err
-	}
-	return publisher, nil
+	return &Publisher{cfg: normalized}, nil
 }
 
 func (p *Publisher) connectLocked(ctx context.Context) error {
 	p.resetLocked()
-	conn, err := dial(ctx, p.cfg.Config)
+	conn, raw, err := dial(ctx, p.cfg.Config)
 	if err != nil {
 		return err
+	}
+	stopWatch := watchConnection(ctx, raw)
+	defer stopWatch()
+	if raw != nil {
+		_ = raw.SetDeadline(boundDeadline(ctx, p.cfg.ConnectTimeout))
 	}
 	success := false
 	defer func() {
 		if !success {
-			_ = conn.Close()
+			closeBrokerConnection(conn, raw, p.cfg.ConnectTimeout)
 		}
 	}()
 	ch, err := conn.Channel()
@@ -59,19 +61,18 @@ func (p *Publisher) connectLocked(ctx context.Context) error {
 	if err := declareExchange(ch, p.cfg.Exchange); err != nil {
 		return err
 	}
-	for _, queue := range p.cfg.ExpectedQueues {
-		if queue == "" {
-			continue
-		}
-		if _, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil); err != nil {
-			return fmt.Errorf("rabbit: expected queue %q is unavailable: %w", queue, err)
-		}
+	if err := establishBindings(ch, p.cfg); err != nil {
+		return err
 	}
 	if err := ch.Confirm(false); err != nil {
 		return fmt.Errorf("rabbit: enable publisher confirms: %w", err)
 	}
 	returns := ch.NotifyReturn(make(chan amqp.Return, 8))
+	if raw != nil {
+		_ = raw.SetDeadline(time.Time{})
+	}
 	p.conn = conn
+	p.raw = raw
 	p.ch = ch
 	p.returns = returns
 	success = true
@@ -79,15 +80,15 @@ func (p *Publisher) connectLocked(ctx context.Context) error {
 }
 
 func (p *Publisher) resetLocked() {
-	if p.ch != nil && !p.ch.IsClosed() {
-		_ = p.ch.Close()
-	}
-	if p.conn != nil && !p.conn.IsClosed() {
-		_ = p.conn.Close()
-	}
+	conn := p.conn
+	raw := p.raw
 	p.ch = nil
 	p.conn = nil
+	p.raw = nil
 	p.returns = nil
+	if conn != nil || raw != nil {
+		closeBrokerConnection(conn, raw, p.cfg.ConnectTimeout)
+	}
 }
 
 func (p *Publisher) ensureLocked(ctx context.Context) error {
@@ -101,7 +102,8 @@ func (p *Publisher) ensureLocked(ctx context.Context) error {
 }
 
 // Publish sends one envelope and waits for a publisher confirm. A mandatory
-// message returned by RabbitMQ is reported as ErrUnroutable.
+// message returned by RabbitMQ is reported as ErrUnroutable. Transport and
+// broker availability errors are marked transient for the outbox relay.
 func (p *Publisher) Publish(ctx context.Context, envelope outbox.Envelope) error {
 	body, err := json.Marshal(envelope)
 	if err != nil {
@@ -110,7 +112,7 @@ func (p *Publisher) Publish(ctx context.Context, envelope outbox.Envelope) error
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.ensureLocked(ctx); err != nil {
-		return err
+		return outbox.Transient(err)
 	}
 	message := publishingForEnvelope(
 		envelope.ID,
@@ -123,11 +125,13 @@ func (p *Publisher) Publish(ctx context.Context, envelope outbox.Envelope) error
 	start := time.Now()
 	outcome, err := publishConfirmed(
 		ctx,
+		p.raw,
 		p.ch,
 		p.returns,
 		p.cfg.Exchange,
 		envelope.Type,
 		true,
+		p.cfg.ConnectTimeout,
 		message,
 	)
 	duration := time.Since(start)
@@ -135,15 +139,16 @@ func (p *Publisher) Publish(ctx context.Context, envelope outbox.Envelope) error
 		p.cfg.Metrics.ObservePublish(p.cfg.Exchange, outcome, duration)
 	}
 	if err != nil {
-		if !errors.Is(err, ErrUnroutable) {
-			p.resetLocked()
+		if errors.Is(err, ErrUnroutable) {
+			return err
 		}
-		return err
+		p.resetLocked()
+		return outbox.Transient(err)
 	}
 	return nil
 }
 
-// Close closes the publisher connection.
+// Close closes the publisher connection within a bounded timeout.
 func (p *Publisher) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
