@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -68,6 +69,8 @@ type Config struct {
 	Scopes            []string
 	SessionTTL        time.Duration
 	CookieSecure      bool
+	HTTPTimeout       time.Duration
+	Logger            *slog.Logger
 }
 
 // Service owns the OIDC flow, SCS sessions and browser credential resolution.
@@ -78,6 +81,7 @@ type Service struct {
 	oauth2             *oauth2.Config
 	verifier           *oidc.IDTokenVerifier
 	sessions           *scs.SessionManager
+	httpClient         *http.Client
 	endSessionEndpoint string
 	crossOrigin        *http.CrossOriginProtection
 
@@ -105,17 +109,32 @@ func New(ctx context.Context, pool *pgxpool.Pool, cfg Config) (*Service, error) 
 	if err := validateAuthConfig(&cfg); err != nil {
 		return nil, err
 	}
-	provider, err := oidc.NewProvider(ctx, cfg.Issuer)
+	client := httpClient(cfg.HTTPTimeout)
+	disc, err := discover(ctx, cfg.Issuer, client)
 	if err != nil {
-		return nil, fmt.Errorf("identity: provider discovery: %w", err)
+		return nil, err
 	}
-	var metadata struct {
-		EndSessionEndpoint string `json:"end_session_endpoint"`
-	}
-	_ = provider.Claims(&metadata)
+	return newService(pool, cfg, disc, client, nil)
+}
 
+func newService(
+	pool *pgxpool.Pool,
+	cfg Config,
+	disc *discovery,
+	client *http.Client,
+	store scs.Store,
+) (*Service, error) {
+	if store == nil {
+		if pool == nil {
+			return nil, errors.New("identity: nil pool")
+		}
+		store = pgxstore.NewWithConfig(pool, pgxstore.Config{CleanUpInterval: 0})
+	}
+	if client == nil {
+		client = httpClient(cfg.HTTPTimeout)
+	}
 	sessions := scs.New()
-	sessions.Store = pgxstore.NewWithConfig(pool, pgxstore.Config{CleanUpInterval: 0})
+	sessions.Store = store
 	sessions.Lifetime = cfg.SessionTTL
 	sessions.Cookie.Name = SessionCookieName
 	sessions.Cookie.HttpOnly = true
@@ -123,7 +142,7 @@ func New(ctx context.Context, pool *pgxpool.Pool, cfg Config) (*Service, error) 
 	sessions.Cookie.SameSite = http.SameSiteLaxMode
 	sessions.Cookie.Persist = true
 	sessions.HashTokenInStore = true
-	sessions.ErrorFunc = func(w http.ResponseWriter, _ *http.Request, _ error) {
+	sessions.ErrorFunc = func(w http.ResponseWriter, r *http.Request, _ error) {
 		problem.Write(w, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
 	}
 
@@ -135,9 +154,10 @@ func New(ctx context.Context, pool *pgxpool.Pool, cfg Config) (*Service, error) 
 	return &Service{
 		cfg:                cfg,
 		pool:               pool,
-		provider:           provider,
-		verifier:           provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
-		endSessionEndpoint: metadata.EndSessionEndpoint,
+		provider:           disc.provider,
+		verifier:           disc.provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
+		endSessionEndpoint: disc.endSessionEndpoint,
+		httpClient:         client,
 		crossOrigin:        crossOrigin,
 		sessions:           sessions,
 		oauth2: &oauth2.Config{
@@ -145,7 +165,7 @@ func New(ctx context.Context, pool *pgxpool.Pool, cfg Config) (*Service, error) 
 			ClientSecret: cfg.ClientSecret,
 			RedirectURL:  cfg.RedirectURL,
 			Scopes:       cfg.Scopes,
-			Endpoint:     provider.Endpoint(),
+			Endpoint:     disc.provider.Endpoint(),
 		},
 	}, nil
 }
@@ -173,8 +193,8 @@ func validateAuthConfig(cfg *Config) error {
 			return fmt.Errorf("identity: %s: %w", name, err)
 		}
 	}
-	if !cfg.CookieSecure && !isLoopbackURL(cfg.RedirectURL) {
-		return errors.New("identity: CookieSecure must be true outside loopback")
+	if !cfg.CookieSecure && !isLocalHTTPURL(cfg.RedirectURL) {
+		return errors.New("identity: CookieSecure must be true outside local HTTP")
 	}
 	return nil
 }
@@ -195,12 +215,12 @@ func validateAuthURL(raw string) error {
 	return errors.New("must use https (http is allowed only for loopback)")
 }
 
-func isLoopbackURL(raw string) bool {
+func isLocalHTTPURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}
-	return u.Scheme == "https" || (u.Scheme == "http" && isLoopbackHost(u.Hostname()))
+	return u.Scheme == "http" && isLoopbackHost(u.Hostname())
 }
 
 func isLoopbackHost(host string) bool {
@@ -223,11 +243,42 @@ func (s *Service) accountsSnapshot() Accounts {
 // Routes mounts login, callback and logout handlers with session middleware.
 func (s *Service) Routes(router chi.Router) {
 	router.Group(func(r chi.Router) {
-		r.Use(s.sessions.LoadAndSave)
+		r.Use(s.loadSession)
 		r.Get(AuthLoginPath, s.handleLogin)
 		r.Get(AuthCallbackPath, s.handleCallback)
 		r.With(s.crossOrigin.Handler).Post(AuthLogoutPath, s.handleLogout)
 	})
+}
+
+func (s *Service) loadSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Cookie")
+		token := ""
+		if cookie, err := r.Cookie(s.sessions.Cookie.Name); err == nil {
+			token = cookie.Value
+		}
+		ctx, err := s.sessions.Load(r.Context(), token)
+		if err != nil {
+			logIdentityFailure(s.cfg.Logger, r.Context(), "", "session_load_failed")
+			problem.Write(w, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Service) saveSession(ctx context.Context, w http.ResponseWriter) error {
+	switch s.sessions.Status(ctx) {
+	case scs.Modified:
+		token, expiry, err := s.sessions.Commit(ctx)
+		if err != nil {
+			return err
+		}
+		s.sessions.WriteSessionCookie(ctx, w, token, expiry)
+	case scs.Destroyed:
+		s.sessions.WriteSessionCookie(ctx, w, "", time.Time{})
+	}
+	return nil
 }
 
 // BrowserCredentials loads the browser session, resolves the active local
@@ -238,38 +289,58 @@ func (s *Service) BrowserCredentials(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if actor, ok := s.actorFromSession(r.Context()); ok {
-			r = r.WithContext(WithActor(r.Context(), actor))
+		actor, ok, err := s.actorFromSession(r.Context())
+		if err != nil {
+			logIdentityFailure(s.cfg.Logger, r.Context(), "", "account_lookup_failed")
+			problem.Write(w, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
+			return
 		}
-		next.ServeHTTP(w, r)
+		if !ok {
+			if err := s.saveSession(r.Context(), w); err != nil {
+				logIdentityFailure(s.cfg.Logger, r.Context(), "", "session_commit_failed")
+				problem.Write(w, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(WithActor(r.Context(), actor)))
 	})
-	return s.sessions.LoadAndSave(s.crossOrigin.Handler(resolve))
+	return s.loadSession(s.crossOrigin.Handler(resolve))
 }
 
-func (s *Service) actorFromSession(ctx context.Context) (Actor, bool) {
+func (s *Service) actorFromSession(ctx context.Context) (Actor, bool, error) {
 	userID := s.sessions.GetString(ctx, sessionUserKey)
 	if userID == "" {
-		return Actor{}, false
+		return Actor{}, false, nil
 	}
 	version := s.sessions.GetInt64(ctx, sessionVersionKey)
 	accounts := s.accountsSnapshot()
 	if accounts == nil {
-		return Actor{}, false
+		return Actor{}, false, errors.New("identity: accounts are not configured")
 	}
 	active, err := accounts.ActiveSession(ctx, userID, version)
 	if err != nil {
-		return Actor{}, false
+		return Actor{}, false, err
 	}
 	if !active {
-		_ = s.sessions.Destroy(ctx)
-		return Actor{}, false
+		if err := s.sessions.Destroy(ctx); err != nil {
+			return Actor{}, false, err
+		}
+		return Actor{}, false, nil
 	}
-	return Actor{UserID: userID}, true
+	return Actor{UserID: userID, Credential: CredentialSession}, true, nil
 }
 
 func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	authURL, err := s.StartLogin(r.Context(), r.URL.Query().Get("return"))
 	if err != nil {
+		logIdentityFailure(s.cfg.Logger, r.Context(), "", "login_start_failed")
+		problem.Write(w, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
+		return
+	}
+	if err := s.saveSession(r.Context(), w); err != nil {
+		logIdentityFailure(s.cfg.Logger, r.Context(), "", "session_commit_failed")
 		problem.Write(w, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
 		return
 	}
@@ -314,7 +385,7 @@ func (s *Service) handleCallback(w http.ResponseWriter, r *http.Request) {
 	expectedState := s.sessions.GetString(ctx, loginStateKey)
 	if state == "" || expectedState == "" ||
 		subtle.ConstantTimeCompare([]byte(state), []byte(expectedState)) != 1 {
-		s.writeAuthProblem(w, http.StatusBadRequest, "The sign-in callback is invalid.")
+		s.writeSessionProblem(w, r, http.StatusBadRequest, "The sign-in callback is invalid.")
 		return
 	}
 
@@ -326,29 +397,29 @@ func (s *Service) handleCallback(w http.ResponseWriter, r *http.Request) {
 	s.sessions.Remove(ctx, loginStartedKey)
 
 	if startedUnix <= 0 || time.Since(time.Unix(startedUnix, 0)) > loginStateTTL {
-		s.writeAuthProblem(w, http.StatusBadRequest, "The sign-in callback expired.")
+		s.writeSessionProblem(w, r, http.StatusBadRequest, "The sign-in callback expired.")
 		return
 	}
 	if query.Get("error") != "" || query.Get("code") == "" {
-		s.writeAuthProblem(w, http.StatusBadRequest, "The sign-in callback is invalid.")
+		s.writeSessionProblem(w, r, http.StatusBadRequest, "The sign-in callback is invalid.")
 		return
 	}
 
-	exchangeCtx := oidc.ClientContext(ctx, http.DefaultClient)
+	exchangeCtx := oidc.ClientContext(ctx, s.httpClient)
 	token, err := s.oauth2.Exchange(exchangeCtx, query.Get("code"), oauth2.VerifierOption(verifier))
 	if err != nil {
-		s.writeAuthProblem(w, http.StatusBadRequest, "The sign-in callback is invalid.")
+		s.writeSessionProblem(w, r, http.StatusBadRequest, "The sign-in callback is invalid.")
 		return
 	}
 	rawIDToken, ok := token.Extra("id_token").(string)
 	if !ok || rawIDToken == "" {
-		s.writeAuthProblem(w, http.StatusBadRequest, "The sign-in callback is invalid.")
+		s.writeSessionProblem(w, r, http.StatusBadRequest, "The sign-in callback is invalid.")
 		return
 	}
 	idToken, err := s.verifier.Verify(exchangeCtx, rawIDToken)
 	if err != nil ||
 		subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(nonce)) != 1 {
-		s.writeAuthProblem(w, http.StatusBadRequest, "The sign-in callback is invalid.")
+		s.writeSessionProblem(w, r, http.StatusBadRequest, "The sign-in callback is invalid.")
 		return
 	}
 
@@ -358,7 +429,11 @@ func (s *Service) handleCallback(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
-		s.writeAuthProblem(w, http.StatusBadRequest, "The sign-in callback is invalid.")
+		s.writeSessionProblem(w, r, http.StatusBadRequest, "The sign-in callback is invalid.")
+		return
+	}
+	if err := validateSubject(idToken.Subject); err != nil {
+		s.writeSessionProblem(w, r, http.StatusBadRequest, "The sign-in callback is invalid.")
 		return
 	}
 	name := strings.TrimSpace(claims.Name)
@@ -367,7 +442,8 @@ func (s *Service) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	accounts := s.accountsSnapshot()
 	if accounts == nil {
-		s.writeAuthProblem(w, http.StatusInternalServerError, "An unexpected error occurred.")
+		logIdentityFailure(s.cfg.Logger, ctx, "", "accounts_not_configured")
+		s.writeSessionProblem(w, r, http.StatusInternalServerError, "An unexpected error occurred.")
 		return
 	}
 	account, err := accounts.EnsureAccount(ctx, ExternalIdentity{
@@ -378,15 +454,15 @@ func (s *Service) handleCallback(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, ErrAccountBlocked) {
-			s.writeAuthProblem(w, http.StatusForbidden, "Account access is unavailable.")
+			s.writeSessionProblem(w, r, http.StatusForbidden, "Account access is unavailable.")
 			return
 		}
-		s.writeAuthProblem(w, http.StatusInternalServerError, "An unexpected error occurred.")
+		s.writeSessionProblem(w, r, http.StatusInternalServerError, "An unexpected error occurred.")
 		return
 	}
 
 	if err := s.sessions.RenewToken(ctx); err != nil {
-		s.writeAuthProblem(w, http.StatusInternalServerError, "An unexpected error occurred.")
+		s.writeSessionProblem(w, r, http.StatusInternalServerError, "An unexpected error occurred.")
 		return
 	}
 	s.sessions.Put(ctx, sessionUserKey, account.UserID)
@@ -396,6 +472,11 @@ func (s *Service) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if !safeRedirect(returnTo) {
 		returnTo = "/"
 	}
+	if err := s.saveSession(ctx, w); err != nil {
+		logIdentityFailure(s.cfg.Logger, ctx, "", "session_commit_failed")
+		problem.Write(w, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
+		return
+	}
 	http.Redirect(w, r, returnTo, http.StatusSeeOther)
 }
 
@@ -403,7 +484,13 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	idToken := s.sessions.GetString(ctx, sessionIDTokenKey)
 	if err := s.sessions.Destroy(ctx); err != nil {
-		s.writeAuthProblem(w, http.StatusInternalServerError, "An unexpected error occurred.")
+		logIdentityFailure(s.cfg.Logger, ctx, "", "session_delete_failed")
+		problem.Write(w, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
+		return
+	}
+	if err := s.saveSession(ctx, w); err != nil {
+		logIdentityFailure(s.cfg.Logger, ctx, "", "session_commit_failed")
+		problem.Write(w, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
 		return
 	}
 	redirect := s.cfg.LogoutRedirectURL
@@ -422,8 +509,20 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, redirect, http.StatusSeeOther)
 }
 
-func (s *Service) writeAuthProblem(w http.ResponseWriter, status int, detail string) {
+func (s *Service) writeSessionProblem(w http.ResponseWriter, r *http.Request, status int, detail string) {
+	if err := s.saveSession(r.Context(), w); err != nil {
+		logIdentityFailure(s.cfg.Logger, r.Context(), "", "session_commit_failed")
+		problem.Write(w, problem.New(http.StatusInternalServerError, "An unexpected error occurred."))
+		return
+	}
 	problem.Write(w, problem.New(status, detail))
+}
+
+func validateSubject(subject string) error {
+	if subject == "" || strings.TrimSpace(subject) == "" || strings.TrimSpace(subject) != subject {
+		return errors.New("identity: invalid subject")
+	}
+	return nil
 }
 
 // CleanupExpiredSessions deletes expired rows; the host schedules it.

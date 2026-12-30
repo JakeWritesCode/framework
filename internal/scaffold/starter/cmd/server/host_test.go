@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -457,19 +458,35 @@ func TestMetricsAbsentFromPublicIngress(t *testing.T) {
 	}
 }
 
-func TestServingNeverMigrates(t *testing.T) {
+func TestServingNeverMigratesAndReadinessRequiresSchema(t *testing.T) {
 	dsn := newTestDatabase(t)
 	h, cancel, _ := startHost(t, dsn, hostOptions{Logger: hostTestLogger(&syncBuffer{})})
 	defer cancel()
 
 	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get("http://" + h.httpAddr + "/readyz")
+	healthResp, err := client.Get("http://" + h.httpAddr + "/healthz")
+	if err != nil {
+		t.Fatalf("health request: %v", err)
+	}
+	_ = healthResp.Body.Close()
+	if healthResp.StatusCode != http.StatusOK {
+		t.Fatalf("health status = %d, want 200", healthResp.StatusCode)
+	}
+	landingResp, err := client.Get("http://" + h.httpAddr + "/")
+	if err != nil {
+		t.Fatalf("landing request: %v", err)
+	}
+	_ = landingResp.Body.Close()
+	if landingResp.StatusCode != http.StatusOK {
+		t.Fatalf("landing status = %d, want 200", landingResp.StatusCode)
+	}
+	readyResp, err := client.Get("http://" + h.httpAddr + "/readyz")
 	if err != nil {
 		t.Fatalf("ready request: %v", err)
 	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("ready status = %d, want %d", resp.StatusCode, http.StatusOK)
+	_ = readyResp.Body.Close()
+	if readyResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("empty DB ready status = %d, want 503", readyResp.StatusCode)
 	}
 
 	pool := openTestPool(t, dsn)
@@ -482,6 +499,49 @@ func TestServingNeverMigrates(t *testing.T) {
 	}
 	if gooseTable != nil || profilesTable != nil {
 		t.Fatalf("serving created tables: goose=%v profiles=%v", gooseTable, profilesTable)
+	}
+
+	applyMigrations(t, dsn)
+	readyResp, err = client.Get("http://" + h.httpAddr + "/readyz")
+	if err != nil {
+		t.Fatalf("ready after migrate request: %v", err)
+	}
+	_ = readyResp.Body.Close()
+	if readyResp.StatusCode != http.StatusOK {
+		t.Fatalf("migrated DB ready status = %d, want 200", readyResp.StatusCode)
+	}
+}
+
+func TestReadyzRejectsPartiallyMigratedSchema(t *testing.T) {
+	dsn := newTestDatabase(t)
+	usersSQL, err := migrations.Files.ReadFile("00001_users.sql")
+	if err != nil {
+		t.Fatalf("read users migration: %v", err)
+	}
+	pool := openTestPool(t, dsn)
+	if err := postgres.Migrate(context.Background(), pool, fstest.MapFS{
+		"00001_users.sql": &fstest.MapFile{Data: usersSQL},
+	}); err != nil {
+		t.Fatalf("apply first migration: %v", err)
+	}
+	h, cancel, _ := startHost(t, dsn, hostOptions{Logger: hostTestLogger(&syncBuffer{})})
+	defer cancel()
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get("http://" + h.httpAddr + "/readyz")
+	if err != nil {
+		t.Fatalf("ready request: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("partially migrated ready status = %d, want 503", resp.StatusCode)
+	}
+	healthResp, err := client.Get("http://" + h.httpAddr + "/healthz")
+	if err != nil {
+		t.Fatalf("health request: %v", err)
+	}
+	_ = healthResp.Body.Close()
+	if healthResp.StatusCode != http.StatusOK {
+		t.Fatalf("health status = %d, want 200", healthResp.StatusCode)
 	}
 }
 
@@ -691,6 +751,7 @@ func newHostTestEnv(t *testing.T, dsn string) hostTestEnv {
 				SessionTTL:             time.Hour,
 				CookieSecure:           false,
 				SessionCleanupInterval: time.Minute,
+				HTTPTimeout:            2 * time.Second,
 			},
 			Log: telemetry.LoggerConfig{
 				Level:       slog.LevelDebug,

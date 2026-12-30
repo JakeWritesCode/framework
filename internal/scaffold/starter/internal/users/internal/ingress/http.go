@@ -37,9 +37,12 @@ func New(users *domain.Service, credentials func(http.Handler) http.Handler) (*H
 	h := &HTTP{users: users, credentials: credentials}
 	h.validator = nethttpmiddleware.OapiRequestValidatorWithOptions(spec, &nethttpmiddleware.Options{
 		Options: openapi3filter.Options{
-			AuthenticationFunc: func(ctx context.Context, _ *openapi3filter.AuthenticationInput) error {
-				_, err := identity.FromContext(ctx)
-				return err
+			AuthenticationFunc: func(ctx context.Context, input *openapi3filter.AuthenticationInput) error {
+				actor, err := identity.FromContext(ctx)
+				if err != nil {
+					return err
+				}
+				return authorizeCredential(actor, input)
 			},
 		},
 		ErrorHandlerWithOpts: func(
@@ -53,6 +56,32 @@ func New(users *domain.Service, credentials func(http.Handler) http.Handler) (*H
 		},
 	})
 	return h, nil
+}
+
+func authorizeCredential(actor identity.Actor, input *openapi3filter.AuthenticationInput) error {
+	if input == nil || input.SecurityScheme == nil {
+		return identity.ErrNoActor
+	}
+	scheme := input.SecurityScheme
+	switch {
+	case scheme.Type == "apiKey" && strings.EqualFold(scheme.In, "cookie"):
+		if actor.Credential != identity.CredentialSession {
+			return identity.ErrNoActor
+		}
+		return nil
+	case scheme.Type == "oauth2" ||
+		scheme.Type == "openIdConnect" ||
+		(scheme.Type == "http" && strings.EqualFold(scheme.Scheme, "bearer")):
+		if actor.Credential != identity.CredentialBearer {
+			return identity.ErrNoActor
+		}
+		if !actor.HasScopes(input.Scopes) {
+			return &identity.ScopeError{Required: append([]string(nil), input.Scopes...)}
+		}
+		return nil
+	default:
+		return identity.ErrNoActor
+	}
 }
 
 // Routes mounts the users API on the host router.

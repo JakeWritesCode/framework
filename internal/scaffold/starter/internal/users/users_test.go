@@ -101,11 +101,7 @@ func withUsers(t *testing.T, fn func(*fixture)) {
 			_ = accessTokens.Close(ctx)
 		})
 		app, err := New(db.Pool, Config{
-			Credentials: identity.BrowserAndAPICredentials(
-				authService,
-				accessTokens,
-				identity.APIScopeProfileRead,
-			),
+			Credentials: identity.BrowserAndAPICredentials(authService, accessTokens),
 		})
 		if err != nil {
 			t.Fatalf("create users app: %v", err)
@@ -114,6 +110,11 @@ func withUsers(t *testing.T, fn func(*fixture)) {
 		accessTokens.SetAccounts(app.Accounts())
 
 		router := chi.NewRouter()
+		router.Get("/", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<!doctype html><html><body>landing</body></html>\n"))
+		})
 		authService.Routes(router)
 		app.Routes(router)
 
@@ -1253,6 +1254,160 @@ func TestDisableThenReactivateInvalidatesBothBrowserSessions(t *testing.T) {
 	})
 }
 
+func TestLandingRouteCompletesLoginReturnAndLogoutPaths(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+
+		assertLanding := func(label string) {
+			t.Helper()
+			resp, err := noRedirectClient.Get(f.baseURL + "/")
+			if err != nil {
+				t.Fatalf("%s landing request: %v", label, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s landing status = %d, want 200: %s", label, resp.StatusCode, body)
+			}
+			if contentType := resp.Header.Get("Content-Type"); !strings.HasPrefix(contentType, "text/html") {
+				t.Fatalf("%s landing Content-Type = %q, want text/html", label, contentType)
+			}
+		}
+
+		plain := loginBrowser(t, f, "ada-sub", "")
+		defer func() {
+			_ = plain.callbackResp.Body.Close()
+		}()
+		if location := plain.callbackResp.Header.Get("Location"); location != "/" {
+			t.Fatalf("plain login redirect = %q, want /", location)
+		}
+		assertLanding("plain login")
+
+		rejected := loginBrowser(t, f, "ada-sub", "https://evil.example/")
+		defer func() {
+			_ = rejected.callbackResp.Body.Close()
+		}()
+		if location := rejected.callbackResp.Header.Get("Location"); location != "/" {
+			t.Fatalf("rejected return redirect = %q, want /", location)
+		}
+		assertLanding("rejected return")
+
+		logoutResp, _, err := browserLogout(f, rejected.finalCookies, f.baseURL)
+		if err != nil {
+			t.Fatalf("logout: %v", err)
+		}
+		_ = logoutResp.Body.Close()
+		if logoutResp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("logout status = %d, want 303", logoutResp.StatusCode)
+		}
+		providerLogoutURL := logoutResp.Header.Get("Location")
+		if !strings.HasPrefix(providerLogoutURL, f.provider.Server.URL+"/logout") {
+			t.Fatalf("logout redirect = %q, want provider logout", providerLogoutURL)
+		}
+		providerResp, err := noRedirectClient.Get(providerLogoutURL)
+		if err != nil {
+			t.Fatalf("provider logout request: %v", err)
+		}
+		_ = providerResp.Body.Close()
+		if providerResp.StatusCode != http.StatusFound {
+			t.Fatalf("provider logout status = %d, want 302", providerResp.StatusCode)
+		}
+		if location := providerResp.Header.Get("Location"); location != f.baseURL+"/" {
+			t.Fatalf("provider logout redirect = %q, want %q", location, f.baseURL+"/")
+		}
+		assertLanding("logout")
+	})
+}
+
+func TestMissingAndUnavailableAccountsAreDistinguishedAcrossClients(t *testing.T) {
+	t.Run("missing accounts reject credentials", func(t *testing.T) {
+		withUsers(t, func(f *fixture) {
+			f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+			login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+			defer func() {
+				_ = login.callbackResp.Body.Close()
+			}()
+			apiToken := f.provider.MintAccessToken(
+				"ada-sub", testAPIClient, f.apiAudience,
+				[]string{identity.APIScopeProfileRead}, time.Now().Add(time.Hour),
+			)
+			mcpToken := f.provider.MintAccessToken(
+				"ada-sub", testMCPClient, f.mcpAudience,
+				[]string{identity.MCPScopeProfileRead}, time.Now().Add(time.Hour),
+			)
+			f.Exec(t, "DELETE FROM identity_bindings")
+
+			browserResp, browserBody := browserGetMe(t, f, login.finalCookies)
+			if browserResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("browser missing-account status = %d, want 401: %s", browserResp.StatusCode, browserBody)
+			}
+			apiResp, apiBody := apiProfileRequest(t, f, apiToken, nil)
+			if apiResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("API missing-account status = %d, want 401: %s", apiResp.StatusCode, apiBody)
+			}
+			if challenge := apiResp.Header.Get("WWW-Authenticate"); !strings.Contains(challenge, "invalid_token") {
+				t.Fatalf("API challenge = %q, want invalid_token", challenge)
+			}
+			mcpResp, mcpBody := mcpRawRequest(t, f, mcpToken, nil)
+			if mcpResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("MCP missing-account status = %d, want 401: %s", mcpResp.StatusCode, mcpBody)
+			}
+			if challenge := strings.Join(mcpResp.Header.Values("WWW-Authenticate"), " "); !strings.Contains(challenge, "invalid_token") {
+				t.Fatalf("MCP challenge = %q, want invalid_token", challenge)
+			}
+		})
+	})
+
+	t.Run("unavailable account store returns safe server errors", func(t *testing.T) {
+		withUsers(t, func(f *fixture) {
+			f.provider.AddUser(authtest.User{Subject: "ada-sub", Name: "Ada Lovelace"})
+			login := loginBrowser(t, f, "ada-sub", "/v1/users/me")
+			defer func() {
+				_ = login.callbackResp.Body.Close()
+			}()
+			apiToken := f.provider.MintAccessToken(
+				"ada-sub", testAPIClient, f.apiAudience,
+				[]string{identity.APIScopeProfileRead}, time.Now().Add(time.Hour),
+			)
+			mcpToken := f.provider.MintAccessToken(
+				"ada-sub", testMCPClient, f.mcpAudience,
+				[]string{identity.MCPScopeProfileRead}, time.Now().Add(time.Hour),
+			)
+			f.Exec(t, "ALTER TABLE identity_bindings RENAME TO identity_bindings_unavailable")
+
+			assertSafe := func(label string, status int, challenge string, body []byte) {
+				t.Helper()
+				if status != http.StatusInternalServerError {
+					t.Fatalf("%s status = %d, want 500: %s", label, status, body)
+				}
+				if challenge != "" {
+					t.Fatalf("%s unexpectedly returned WWW-Authenticate %q", label, challenge)
+				}
+				for _, leaked := range []string{"identity_bindings", "SQLSTATE", "query active", "users: active"} {
+					if strings.Contains(string(body), leaked) {
+						t.Fatalf("%s leaked %q: %s", label, leaked, body)
+					}
+				}
+			}
+
+			browserResp, browserBody := browserGetMe(t, f, login.finalCookies)
+			assertSafe("browser", browserResp.StatusCode, browserResp.Header.Get("WWW-Authenticate"), browserBody)
+			if browserResp.Header.Get("Content-Type") != problem.ContentType {
+				t.Fatalf("browser Content-Type = %q, want problem", browserResp.Header.Get("Content-Type"))
+			}
+
+			apiResp, apiBody := apiProfileRequest(t, f, apiToken, nil)
+			assertSafe("API", apiResp.StatusCode, apiResp.Header.Get("WWW-Authenticate"), apiBody)
+			if apiResp.Header.Get("Content-Type") != problem.ContentType {
+				t.Fatalf("API Content-Type = %q, want problem", apiResp.Header.Get("Content-Type"))
+			}
+
+			mcpResp, mcpBody := mcpRawRequest(t, f, mcpToken, nil)
+			assertSafe("MCP", mcpResp.StatusCode, strings.Join(mcpResp.Header.Values("WWW-Authenticate"), " "), mcpBody)
+		})
+	})
+}
+
 func wantProblemStatus(t *testing.T, resp *http.Response, status int) {
 	t.Helper()
 	if resp.StatusCode != status {
@@ -1409,11 +1564,11 @@ func TestAccessTokenRejectsInvalidAudienceClientScopeAndCredentials(t *testing.T
 		)
 
 		swappedForAPI := f.provider.MintAccessToken(
-			"ada-sub", testMCPClient, f.mcpAudience,
+			"ada-sub", testAPIClient, f.mcpAudience,
 			[]string{identity.APIScopeProfileRead}, now.Add(time.Hour),
 		)
 		swappedForMCP := f.provider.MintAccessToken(
-			"ada-sub", testAPIClient, f.apiAudience,
+			"ada-sub", testMCPClient, f.apiAudience,
 			[]string{identity.MCPScopeProfileRead}, now.Add(time.Hour),
 		)
 		expiredAPI := f.provider.MintAccessToken(
@@ -1558,22 +1713,24 @@ func TestAccessTokenRejectsInvalidAudienceClientScopeAndCredentials(t *testing.T
 
 func TestMachineCallerCannotUsePersonalEndpoints(t *testing.T) {
 	withUsers(t, func(f *fixture) {
-		machineUserID := "44444444-4444-4444-8444-444444444444"
-		if _, err := f.pool.Exec(
-			context.Background(),
-			"INSERT INTO profiles (id, display_name) VALUES ($1::uuid, 'Machine')",
-			machineUserID,
-		); err != nil {
-			t.Fatalf("seed machine profile: %v", err)
-		}
-		if _, err := f.pool.Exec(
-			context.Background(),
-			"INSERT INTO identity_bindings (issuer, subject, user_id) VALUES ($1, $2, $3::uuid)",
-			f.provider.Issuer,
-			testAPIClient,
-			machineUserID,
-		); err != nil {
-			t.Fatalf("seed machine binding: %v", err)
+		for i, subject := range []string{testAPIClient, testMCPClient} {
+			machineUserID := fmt.Sprintf("44444444-4444-4444-8444-44444444444%d", i)
+			if _, err := f.pool.Exec(
+				context.Background(),
+				"INSERT INTO profiles (id, display_name) VALUES ($1::uuid, 'Machine')",
+				machineUserID,
+			); err != nil {
+				t.Fatalf("seed machine profile: %v", err)
+			}
+			if _, err := f.pool.Exec(
+				context.Background(),
+				"INSERT INTO identity_bindings (issuer, subject, user_id) VALUES ($1, $2, $3::uuid)",
+				f.provider.Issuer,
+				subject,
+				machineUserID,
+			); err != nil {
+				t.Fatalf("seed machine binding: %v", err)
+			}
 		}
 		now := time.Now()
 		apiToken := f.provider.MintAccessToken(

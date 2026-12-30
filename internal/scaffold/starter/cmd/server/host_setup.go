@@ -89,27 +89,17 @@ func (h *host) buildRouter(ctx context.Context, opts hostOptions, mcpMetrics *te
 	if h.cfg.MCP.Issuer != h.cfg.Auth.Issuer {
 		return nil, fmt.Errorf("MCP issuer %q must match auth issuer %q", h.cfg.MCP.Issuer, h.cfg.Auth.Issuer)
 	}
-	identityService, err := identity.New(ctx, h.pool, identityConfig(h.cfg.Auth))
-	if err != nil {
-		return nil, fmt.Errorf("create identity service: %w", err)
-	}
-	h.auth = identityService
-
-	accessTokens, err := identity.NewAccessTokens(ctx, identity.AccessConfig{
-		Issuer: h.cfg.Auth.Issuer,
-		API: identity.AccessAudience{
-			Audience:       h.cfg.API.Audience,
-			AllowedClients: h.cfg.API.AllowedClients,
-		},
-		MCP: identity.AccessAudience{
-			Audience:       h.cfg.MCP.Resource,
-			AllowedClients: h.cfg.MCP.AllowedClients,
-		},
+	services, err := identity.NewServices(ctx, h.pool, identity.ServicesConfig{
+		Browser:     identityConfig(h.cfg.Auth),
+		Access:      accessConfig(h.cfg),
+		HTTPTimeout: h.cfg.Auth.HTTPTimeout,
+		Logger:      h.logger,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create access token verifier: %w", err)
+		return nil, fmt.Errorf("create identity services: %w", err)
 	}
-	h.tokens = accessTokens
+	h.auth = services.Browser
+	h.tokens = services.Access
 	built := false
 	defer func() {
 		if !built {
@@ -118,22 +108,19 @@ func (h *host) buildRouter(ctx context.Context, opts hostOptions, mcpMetrics *te
 	}()
 
 	usersApp, err := users.New(h.pool, users.Config{
-		Credentials: identity.BrowserAndAPICredentials(
-			identityService,
-			accessTokens,
-			identity.APIScopeProfileRead,
-		),
+		Credentials: identity.BrowserAndAPICredentials(services.Browser, services.Access),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create users app: %w", err)
 	}
-	identityService.SetAccounts(usersApp.Accounts())
-	accessTokens.SetAccounts(usersApp.Accounts())
+	services.Browser.SetAccounts(usersApp.Accounts())
+	services.Access.SetAccounts(usersApp.Accounts())
 
 	router := chi.NewRouter()
+	router.Get("/", h.landing)
 	router.Get("/healthz", h.health)
 	router.Get("/readyz", h.ready)
-	identityService.Routes(router)
+	services.Browser.Routes(router)
 	usersApp.Routes(router)
 
 	if err := h.mountMCP(router, usersApp, mcpMetrics); err != nil {
@@ -144,6 +131,20 @@ func (h *host) buildRouter(ctx context.Context, opts hostOptions, mcpMetrics *te
 	}
 	built = true
 	return router, nil
+}
+
+func accessConfig(cfg config.Config) identity.AccessConfig {
+	return identity.AccessConfig{
+		Issuer: cfg.Auth.Issuer,
+		API: identity.AccessAudience{
+			Audience:       cfg.API.Audience,
+			AllowedClients: cfg.API.AllowedClients,
+		},
+		MCP: identity.AccessAudience{
+			Audience:       cfg.MCP.Resource,
+			AllowedClients: cfg.MCP.AllowedClients,
+		},
+	}
 }
 
 func (h *host) mountMCP(

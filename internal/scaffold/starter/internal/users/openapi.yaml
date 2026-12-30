@@ -8,7 +8,8 @@ paths:
       operationId: getMe
       summary: Read the authenticated user's profile
       security:
-        - bearerAuth: []
+        - bearerAuth:
+            - profile:read
         - cookieAuth: []
       responses:
         '200':
@@ -28,8 +29,14 @@ paths:
 components:
   securitySchemes:
     bearerAuth:
-      type: http
-      scheme: bearer
+      type: oauth2
+      flows:
+        authorizationCode:
+          authorizationUrl: https://auth.example.com/oidc/auth
+          tokenUrl: https://auth.example.com/oidc/token
+          scopes:
+            profile:read: Read the authenticated user's profile
+            profile:write: Update the authenticated user's profile
     cookieAuth:
       type: apiKey
       in: cookie

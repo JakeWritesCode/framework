@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -16,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"example.com/you/framework/identity/authtest"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
 	"example.com/you/framework/postgres"
 )
@@ -279,5 +285,202 @@ func envForDSN(dsn string) func(string) string {
 			return dsn
 		}
 		return ""
+	}
+}
+
+func TestRunRejectsInvalidDatabaseConfigBeforeServerSettings(t *testing.T) {
+	err := run(context.Background(), []string{"migrate"}, func(key string) string {
+		switch key {
+		case "DATABASE_URL":
+			return "not a postgres url"
+		case "AUTH_SESSION_TTL":
+			return "not-a-duration"
+		default:
+			return ""
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("run migrate error = %v, want invalid DATABASE_URL", err)
+	}
+}
+
+func TestMigrateIgnoresMalformedServerSettings(t *testing.T) {
+	dsn := newTestDatabase(t)
+	env := envForDSN(dsn)
+	base := env
+	env = func(key string) string {
+		switch key {
+		case "AUTH_SESSION_TTL", "AUTH_HTTP_TIMEOUT", "LOG_LEVEL", "SHUTDOWN_TIMEOUT":
+			return "not-valid"
+		default:
+			return base(key)
+		}
+	}
+	if err := run(context.Background(), []string{"migrate"}, env); err != nil {
+		t.Fatalf("migrate with malformed server settings: %v", err)
+	}
+}
+
+func TestBinarySIGTERMDrainsInFlightRequestAndExitsCleanly(t *testing.T) {
+	dsn := newTestDatabase(t)
+	pool := openTestPool(t, dsn)
+	if err := migrations.Up(context.Background(), pool); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+	provider := authtest.New("test-web-client", "test-web-secret")
+	t.Cleanup(provider.Close)
+
+	dir := t.TempDir()
+	binary := dir + "/server"
+	build := exec.Command("go", "build", "-o", binary, ".")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build server binary: %v\n%s", err, output)
+	}
+
+	httpAddr := freeAddr(t)
+	adminAddr := freeAddr(t)
+	var output bytes.Buffer
+	cmd := exec.Command(binary, "serve")
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"DATABASE_URL=" + dsn,
+		"HTTP_ADDR=" + httpAddr,
+		"ADMIN_ADDR=" + adminAddr,
+		"API_AUDIENCE=https://api.example.test/v1",
+		"API_ALLOWED_CLIENTS=test-api-client",
+		"MCP_ISSUER=" + provider.Issuer,
+		"MCP_RESOURCE=https://mcp.example.test/mcp",
+		"MCP_ALLOWED_CLIENTS=test-mcp-client",
+		"LOG_LEVEL=error",
+		"AUTH_ISSUER=" + provider.Issuer,
+		"AUTH_CLIENT_ID=" + provider.ClientID,
+		"AUTH_CLIENT_SECRET=" + provider.ClientSecret,
+		"AUTH_REDIRECT_URL=http://127.0.0.1/auth/callback",
+		"AUTH_LOGOUT_REDIRECT_URL=http://127.0.0.1/",
+		"AUTH_COOKIE_SECURE=false",
+		"AUTH_HTTP_TIMEOUT=2s",
+		"SHUTDOWN_TIMEOUT=5s",
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start server binary: %v", err)
+	}
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+	processDone := false
+	t.Cleanup(func() {
+		if !processDone {
+			_ = cmd.Process.Kill()
+			<-waitCh
+		}
+	})
+
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := client.Get("http://" + httpAddr + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		select {
+		case err := <-waitCh:
+			processDone = true
+			t.Fatalf("server exited before health check: %v\n%s", err, output.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server did not become healthy: %v\n%s", err, output.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	tx, err := pool.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("begin lock transaction: %v", err)
+	}
+	if _, err := tx.Exec(context.Background(), "LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE"); err != nil {
+		_ = tx.Rollback(context.Background())
+		t.Fatalf("lock sessions: %v", err)
+	}
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			_ = tx.Rollback(context.Background())
+		}
+	})
+
+	loginResp := make(chan *http.Response, 1)
+	loginErr := make(chan error, 1)
+	go func() {
+		resp, err := client.Get("http://" + httpAddr + "/auth/login")
+		if err != nil {
+			loginErr <- err
+			return
+		}
+		loginResp <- resp
+	}()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		var waiting int
+		if err := pool.QueryRow(
+			context.Background(),
+			`SELECT count(*) FROM pg_stat_activity
+			 WHERE datname = current_database()
+			   AND wait_event_type = 'Lock'
+			   AND query ILIKE '%sessions%'`,
+		).Scan(&waiting); err == nil && waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("login request did not block on session lock\n%s", output.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	select {
+	case err := <-waitCh:
+		processDone = true
+		t.Fatalf("server exited before draining in-flight request: %v\n%s", err, output.String())
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	if err := tx.Rollback(context.Background()); err != nil {
+		t.Fatalf("release session lock: %v", err)
+	}
+	locked = false
+	select {
+	case err := <-loginErr:
+		t.Fatalf("login request: %v", err)
+	case resp := <-loginResp:
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("in-flight login status = %d, want 302\n%s", resp.StatusCode, output.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("in-flight login did not complete after lock release\n%s", output.String())
+	}
+	select {
+	case err := <-waitCh:
+		processDone = true
+		if err != nil {
+			t.Fatalf("server exit after SIGTERM: %v\n%s", err, output.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("server did not stop after drain\n%s", output.String())
 	}
 }

@@ -1,29 +1,60 @@
 # framework
 
-A Go starter for building apps that share a Postgres database. The first app is
-`users`. You can run its migrations today. The server and scaffolding CLI are
-still in development.
+A Go starter for building apps that share a Postgres database. The bundled
+`users` app includes migrations, OIDC browser sign-in, signed API and MCP
+access-token verification, read-only profile endpoints and host telemetry.
+The scaffolding CLI and profile editing/deletion flows are future work.
 
-## Run the first migration
+## Run the starter
 
-Start in the repository root with Go 1.26.12 and Docker Compose installed.
+Use Go 1.26.12, Docker Compose and a Logto OSS issuer (or an existing OIDC
+issuer). See [Deploy Logto on Coolify](docs/auth/logto.md), or run it locally
+for development.
 
 ```sh
 cd internal/scaffold/starter
 docker compose up -d --wait postgres
-DATABASE_URL="postgres://garden:garden@127.0.0.1:${POSTGRES_PORT:-5432}/garden?sslmode=disable" \
-  go run ./cmd/server migrate
-docker compose exec -T postgres psql -U garden -d garden -c '\dt'
+cp .env.example .env
 ```
 
-Look for `profiles`, `identity_bindings` and `goose_db_version`. You can run
-the migration again safely. Use `docker compose down` in the same directory
-to stop Postgres and keep your data.
+Register **three separate clients** in Logto as described in
+[Register project clients](docs/auth/clients.md): a browser client, a direct API
+client and an MCP client. Then edit `.env` with:
+
+- `AUTH_ISSUER` and `MCP_ISSUER` set to the same issuer
+- `AUTH_CLIENT_ID` and `AUTH_CLIENT_SECRET` from the browser client
+- `API_AUDIENCE` and `API_ALLOWED_CLIENTS` from the API resource/client
+- `MCP_RESOURCE` and `MCP_ALLOWED_CLIENTS` from the MCP resource/client
+- `AUTH_REDIRECT_URL=http://127.0.0.1:8080/auth/callback` and
+  `AUTH_LOGOUT_REDIRECT_URL=http://127.0.0.1:8080/` matching Logto exactly
+
+Keep the local example explicit: `AUTH_COOKIE_SECURE=false` is accepted only
+when the callback is plain HTTP on a loopback host. Use HTTPS and
+`AUTH_COOKIE_SECURE=true` anywhere else.
+
+```sh
+set -a; . ./.env; set +a
+go run ./cmd/server migrate
+go run ./cmd/server serve
+```
+
+Then open the browser login path with an explicit local return URL:
+
+```text
+http://127.0.0.1:8080/auth/login?return=/v1/users/me
+```
+
+Plain `http://127.0.0.1:8080/auth/login` lands on `/` after sign-in. `/healthz`
+checks the process and `/readyz` requires the migrated schema. Stop `serve`
+with SIGTERM or Ctrl-C so in-flight requests drain; `docker compose down`
+stops Postgres without deleting its volume.
 
 ## Run the checks
 
-From the repository root, `make check` builds, lints and runs the Go tests.
-`make test-postgres` runs the migration tests in a disposable database.
+From the repository root, `make check` builds, lints and runs the fast Go
+suite without Docker. `make test-postgres` runs the full suite against a
+disposable Postgres database. Authentication flows are verified against the
+local test issuer in `make test-postgres`.
 
 ## Documentation
 

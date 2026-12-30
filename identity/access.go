@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/lestrrat-go/httprc/v3"
 	"github.com/lestrrat-go/jwx/v3/jwa"
 	"github.com/lestrrat-go/jwx/v3/jwk"
@@ -30,6 +30,11 @@ const (
 // ErrInvalidToken means an access token failed verification or policy checks.
 var ErrInvalidToken = errors.New("identity: invalid access token")
 
+// ErrAccountLookup means local account status could not be checked.
+var ErrAccountLookup = errors.New("identity: account lookup failed")
+
+var errAuthenticationUnavailable = errors.New("authentication service unavailable")
+
 // AccessAudience configures one resource audience and its approved user clients.
 type AccessAudience struct {
 	Audience       string
@@ -38,9 +43,11 @@ type AccessAudience struct {
 
 // AccessConfig configures access-token verification for the API and MCP.
 type AccessConfig struct {
-	Issuer string
-	API    AccessAudience
-	MCP    AccessAudience
+	Issuer      string
+	API         AccessAudience
+	MCP         AccessAudience
+	HTTPTimeout time.Duration
+	Logger      *slog.Logger
 }
 
 // VerifiedToken is an access token resolved to an active local account.
@@ -64,6 +71,7 @@ type AccessTokens struct {
 	closed     bool
 	accountsMu sync.RWMutex
 	accounts   Accounts
+	logger     *slog.Logger
 }
 
 var allowedAccessAlgorithms = []jwa.SignatureAlgorithm{
@@ -84,18 +92,22 @@ func NewAccessTokens(ctx context.Context, cfg AccessConfig) (*AccessTokens, erro
 	if err := validateAccessConfig(&cfg); err != nil {
 		return nil, err
 	}
-	provider, err := oidc.NewProvider(ctx, cfg.Issuer)
+	client := httpClient(cfg.HTTPTimeout)
+	disc, err := discover(ctx, cfg.Issuer, client)
 	if err != nil {
-		return nil, fmt.Errorf("identity: access provider discovery: %w", err)
+		return nil, err
 	}
-	var metadata struct {
-		JWKSURL string `json:"jwks_uri"`
-	}
-	if err := provider.Claims(&metadata); err != nil || strings.TrimSpace(metadata.JWKSURL) == "" {
-		return nil, errors.New("identity: issuer discovery has no jwks_uri")
-	}
+	return newAccessTokens(ctx, cfg, disc, client)
+}
 
-	cache, err := jwk.NewCache(ctx, httprc.NewClient())
+func newAccessTokens(ctx context.Context, cfg AccessConfig, disc *discovery, client *http.Client) (*AccessTokens, error) {
+	if client == nil {
+		client = httpClient(cfg.HTTPTimeout)
+	}
+	if _, err := jwk.Fetch(ctx, disc.jwksURL, jwk.WithHTTPClient(client)); err != nil {
+		return nil, fmt.Errorf("identity: load JWKS: %w", err)
+	}
+	cache, err := jwk.NewCache(context.Background(), httprc.NewClient(httprc.WithHTTPClient(client)))
 	if err != nil {
 		return nil, fmt.Errorf("identity: create JWKS cache: %w", err)
 	}
@@ -108,25 +120,27 @@ func NewAccessTokens(ctx context.Context, cfg AccessConfig) (*AccessTokens, erro
 		}
 	}()
 	if err := cache.Register(
-		ctx,
-		metadata.JWKSURL,
+		context.Background(),
+		disc.jwksURL,
 		jwk.WithMinInterval(5*time.Minute),
 		jwk.WithMaxInterval(24*time.Hour),
+		jwk.WithWaitReady(false),
 	); err != nil {
 		return nil, fmt.Errorf("identity: register JWKS: %w", err)
 	}
-	keys, err := cache.CachedSet(metadata.JWKSURL)
+	keys, err := cache.CachedSet(disc.jwksURL)
 	if err != nil {
 		return nil, fmt.Errorf("identity: load JWKS: %w", err)
 	}
 	registered = true
 
 	return &AccessTokens{
-		cfg:   cfg,
-		keys:  keys,
-		cache: cache,
-		api:   clientSet(cfg.API.AllowedClients),
-		mcp:   clientSet(cfg.MCP.AllowedClients),
+		cfg:    cfg,
+		keys:   keys,
+		cache:  cache,
+		api:    clientSet(cfg.API.AllowedClients),
+		mcp:    clientSet(cfg.MCP.AllowedClients),
+		logger: cfg.Logger,
 	}, nil
 }
 
@@ -247,10 +261,9 @@ func (a *AccessTokens) verify(ctx context.Context, raw string, audience AccessAu
 		return VerifiedToken{}, ErrInvalidToken
 	}
 	subject, ok := token.Subject()
-	if !ok || strings.TrimSpace(subject) == "" {
+	if !ok || validateSubject(subject) != nil {
 		return VerifiedToken{}, ErrInvalidToken
 	}
-	subject = strings.TrimSpace(subject)
 	expiration, ok := token.Expiration()
 	if !ok || expiration.IsZero() {
 		return VerifiedToken{}, ErrInvalidToken
@@ -280,11 +293,14 @@ func (a *AccessTokens) verify(ctx context.Context, raw string, audience AccessAu
 
 	accounts := a.accountsSnapshot()
 	if accounts == nil {
-		return VerifiedToken{}, ErrInvalidToken
+		return VerifiedToken{}, fmt.Errorf("%w: accounts are not configured", ErrAccountLookup)
 	}
 	account, err := accounts.ActiveAccount(ctx, a.cfg.Issuer, subject)
 	if err != nil {
-		return VerifiedToken{}, ErrInvalidToken
+		if errors.Is(err, ErrAccountNotActive) {
+			return VerifiedToken{}, ErrInvalidToken
+		}
+		return VerifiedToken{}, fmt.Errorf("%w: %w", ErrAccountLookup, err)
 	}
 	return VerifiedToken{
 		UserID:     account.UserID,
@@ -359,22 +375,6 @@ func parseScopes(raw json.RawMessage) []string {
 	return nil
 }
 
-func hasScopes(granted, required []string) bool {
-	for _, want := range required {
-		found := false
-		for _, got := range granted {
-			if got == want {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
-}
-
 // MCPTokenVerifier adapts access-token verification to the MCP SDK.
 func (a *AccessTokens) MCPTokenVerifier() mcpauth.TokenVerifier {
 	return func(ctx context.Context, raw string, req *http.Request) (*mcpauth.TokenInfo, error) {
@@ -383,7 +383,15 @@ func (a *AccessTokens) MCPTokenVerifier() mcpauth.TokenVerifier {
 		}
 		token, err := a.verify(ctx, raw, a.cfg.MCP, a.mcp)
 		if err != nil {
-			return nil, mcpauth.ErrInvalidToken
+			if errors.Is(err, ErrInvalidToken) {
+				return nil, mcpauth.ErrInvalidToken
+			}
+			requestID := ""
+			if req != nil {
+				requestID = req.Header.Get("X-Request-ID")
+			}
+			logIdentityFailure(a.logger, ctx, requestID, "account_lookup_failed")
+			return nil, errAuthenticationUnavailable
 		}
 		return &mcpauth.TokenInfo{
 			UserID:     token.UserID,
@@ -398,8 +406,9 @@ func (a *AccessTokens) MCPTokenVerifier() mcpauth.TokenVerifier {
 	}
 }
 
-// APICredentials verifies an API bearer token and attaches its local actor.
-func (a *AccessTokens) APICredentials(requiredScopes ...string) func(http.Handler) http.Handler {
+// APICredentials verifies an API bearer token and attaches its local actor
+// with the granted scopes. Operation scopes are enforced by OpenAPI security.
+func (a *AccessTokens) APICredentials() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Cookie") != "" {
@@ -413,18 +422,19 @@ func (a *AccessTokens) APICredentials(requiredScopes ...string) func(http.Handle
 			}
 			token, err := a.verify(r.Context(), raw, a.cfg.API, a.api)
 			if err != nil {
-				writeBearerProblem(w, http.StatusUnauthorized, "The access token is invalid.", `Bearer error="invalid_token"`)
-				return
-			}
-			if !hasScopes(token.Scopes, requiredScopes) {
-				challenge := `Bearer error="insufficient_scope"`
-				if len(requiredScopes) > 0 {
-					challenge += `, scope="` + strings.Join(requiredScopes, " ") + `"`
+				if errors.Is(err, ErrInvalidToken) {
+					writeBearerProblem(w, http.StatusUnauthorized, "The access token is invalid.", `Bearer error="invalid_token"`)
+					return
 				}
-				writeBearerProblem(w, http.StatusForbidden, "The access token lacks the required scope.", challenge)
+				logIdentityFailure(a.logger, r.Context(), "", "account_lookup_failed")
+				writeBearerProblem(w, http.StatusInternalServerError, "An unexpected error occurred.", "")
 				return
 			}
-			actor := Actor{UserID: token.UserID}
+			actor := Actor{
+				UserID:     token.UserID,
+				Credential: CredentialBearer,
+				Scopes:     append([]string(nil), token.Scopes...),
+			}
 			next.ServeHTTP(w, r.WithContext(WithActor(r.Context(), actor)))
 		})
 	}
@@ -450,10 +460,9 @@ func writeBearerProblem(w http.ResponseWriter, status int, detail, challenge str
 func BrowserAndAPICredentials(
 	browser *Service,
 	tokens *AccessTokens,
-	apiScopes ...string,
 ) func(http.Handler) http.Handler {
 	browserCredentials := browser.BrowserCredentials
-	apiCredentials := tokens.APICredentials(apiScopes...)
+	apiCredentials := tokens.APICredentials()
 	return func(next http.Handler) http.Handler {
 		browserNext := browserCredentials(next)
 		apiNext := apiCredentials(next)

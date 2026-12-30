@@ -17,6 +17,7 @@ import (
 
 	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
+	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
 	"example.com/you/framework/postgres"
 	"example.com/you/framework/telemetry"
 )
@@ -123,8 +124,19 @@ func (h *host) ready(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("not ready\n"))
 		return
 	}
+	if err := migrations.Ready(ctx, h.pool); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("not ready\n"))
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ready\n"))
+}
+
+func (h *host) landing(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("<!doctype html><html><head><title>App</title></head><body><h1>App</h1><p><a href=\"/auth/login\">Sign in</a> or <a href=\"/v1/users/me\">read your profile</a>.</p></body></html>\n"))
 }
 
 func (h *host) serve(ctx context.Context) error {

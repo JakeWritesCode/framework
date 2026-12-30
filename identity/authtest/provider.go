@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +32,7 @@ type codeRecord struct {
 	clientID  string
 	nonce     string
 	challenge string
+	method    string
 	redirect  string
 }
 
@@ -45,6 +47,9 @@ type Provider struct {
 	codes         map[string]codeRecord
 	users         map[string]User
 	nonceOverride string
+	discoveryGate <-chan struct{}
+	tokenGate     <-chan struct{}
+	jwksGate      <-chan struct{}
 }
 
 // New starts a test OIDC provider. Register users with AddUser.
@@ -62,15 +67,56 @@ func New(clientID, clientSecret string) *Provider {
 	mux.HandleFunc("/jwks", p.jwks)
 	mux.HandleFunc("/authorize", p.authorize)
 	mux.HandleFunc("/token", p.token)
-	mux.HandleFunc("/logout", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	p.Server = httptest.NewServer(mux)
-	p.Issuer = p.Server.URL + "/oidc"
+	mux.HandleFunc("/logout", p.logout)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	serverURL := "http://" + listener.Addr().String()
+	p.Issuer = serverURL + "/oidc"
+	p.Server = httptest.NewUnstartedServer(mux)
+	_ = p.Server.Listener.Close()
+	p.Server.Listener = listener
+	p.Server.Start()
 	return p
 }
 
 func (p *Provider) Close() { p.Server.Close() }
 
 func (p *Provider) AddUser(u User) { p.mu.Lock(); p.users[u.Subject] = u; p.mu.Unlock() }
+
+// SetDiscoveryGate blocks discovery until gate is closed or the request ends.
+func (p *Provider) SetDiscoveryGate(gate <-chan struct{}) {
+	p.mu.Lock()
+	p.discoveryGate = gate
+	p.mu.Unlock()
+}
+
+// SetTokenGate blocks token exchange until gate is closed or the request ends.
+func (p *Provider) SetTokenGate(gate <-chan struct{}) {
+	p.mu.Lock()
+	p.tokenGate = gate
+	p.mu.Unlock()
+}
+
+// SetJWKSGate blocks JWKS serving until gate is closed or the request ends.
+func (p *Provider) SetJWKSGate(gate <-chan struct{}) {
+	p.mu.Lock()
+	p.jwksGate = gate
+	p.mu.Unlock()
+}
+
+func waitGate(r *http.Request, gate <-chan struct{}) bool {
+	if gate == nil {
+		return true
+	}
+	select {
+	case <-gate:
+		return true
+	case <-r.Context().Done():
+		return false
+	}
+}
 
 // SetNonceOverride replaces the nonce in ID tokens until cleared.
 func (p *Provider) SetNonceOverride(nonce string) {
@@ -79,7 +125,13 @@ func (p *Provider) SetNonceOverride(nonce string) {
 	p.mu.Unlock()
 }
 
-func (p *Provider) discovery(w http.ResponseWriter, _ *http.Request) {
+func (p *Provider) discovery(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	gate := p.discoveryGate
+	p.mu.Unlock()
+	if !waitGate(r, gate) {
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"issuer":                                p.Issuer,
 		"authorization_endpoint":                p.Server.URL + "/authorize",
@@ -95,7 +147,13 @@ func (p *Provider) discovery(w http.ResponseWriter, _ *http.Request) {
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-func (p *Provider) jwks(w http.ResponseWriter, _ *http.Request) {
+func (p *Provider) jwks(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	gate := p.jwksGate
+	p.mu.Unlock()
+	if !waitGate(r, gate) {
+		return
+	}
 	n := b64(p.Key.N.Bytes())
 	e := b64(big.NewInt(int64(p.Key.E)).Bytes())
 	_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]any{{
@@ -124,6 +182,12 @@ func (p *Provider) authorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid client", http.StatusBadRequest)
 		return
 	}
+	if q.Get("response_type") != "code" ||
+		q.Get("code_challenge") == "" ||
+		q.Get("code_challenge_method") != "S256" {
+		http.Error(w, "invalid authorization request", http.StatusBadRequest)
+		return
+	}
 	p.mu.Lock()
 	user, ok := p.users[q.Get("login_hint")]
 	if !ok {
@@ -142,7 +206,8 @@ func (p *Provider) authorize(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	p.codes[code] = codeRecord{
 		user: user, clientID: q.Get("client_id"), nonce: q.Get("nonce"),
-		challenge: q.Get("code_challenge"), redirect: q.Get("redirect_uri"),
+		challenge: q.Get("code_challenge"), method: q.Get("code_challenge_method"),
+		redirect: q.Get("redirect_uri"),
 	}
 	p.mu.Unlock()
 	u, _ := url.Parse(q.Get("redirect_uri"))
@@ -160,6 +225,12 @@ func random() string {
 }
 
 func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	gate := p.tokenGate
+	p.mu.Unlock()
+	if !waitGate(r, gate) {
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -183,9 +254,17 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid code", http.StatusBadRequest)
 		return
 	}
+	if r.FormValue("redirect_uri") != rec.redirect {
+		http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
+		return
+	}
+	if rec.challenge == "" || rec.method != "S256" {
+		http.Error(w, "invalid pkce", http.StatusBadRequest)
+		return
+	}
 	verifier := r.FormValue("code_verifier")
 	sum := sha256.Sum256([]byte(verifier))
-	if rec.challenge != "" && rec.challenge != b64(sum[:]) {
+	if rec.challenge != b64(sum[:]) {
 		http.Error(w, "invalid pkce", http.StatusBadRequest)
 		return
 	}
@@ -215,6 +294,14 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 		"access_token": access, "token_type": "Bearer", "expires_in": 600,
 		"id_token": idTok, "refresh_token": random(), "scope": "openid profile email",
 	})
+}
+
+func (p *Provider) logout(w http.ResponseWriter, r *http.Request) {
+	if target := r.URL.Query().Get("post_logout_redirect_uri"); target != "" {
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 // MintAccessToken signs a resource-bound access token for tests.

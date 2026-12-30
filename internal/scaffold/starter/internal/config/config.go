@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"example.com/you/framework/postgres"
 	"example.com/you/framework/telemetry"
 )
@@ -60,13 +62,29 @@ type AuthConfig struct {
 	SessionTTL             time.Duration
 	CookieSecure           bool
 	SessionCleanupInterval time.Duration
+	HTTPTimeout            time.Duration
 }
 
-// Load reads configuration through getenv.
-func Load(getenv func(string) string) (Config, error) {
+// LoadDatabase reads only database settings for migration commands.
+func LoadDatabase(getenv func(string) string) (postgres.Config, error) {
 	databaseURL := strings.TrimSpace(getenv("DATABASE_URL"))
 	if databaseURL == "" {
-		return Config{}, errors.New("config: DATABASE_URL is required")
+		return postgres.Config{}, errors.New("config: DATABASE_URL is required")
+	}
+	if _, err := pgxpool.ParseConfig(databaseURL); err != nil {
+		return postgres.Config{}, fmt.Errorf("config: parse DATABASE_URL: %w", err)
+	}
+	return postgres.Config{
+		URL:  databaseURL,
+		Name: valueOr(getenv, "DATABASE_POOL_NAME", "default"),
+	}, nil
+}
+
+// Load reads full server configuration through getenv.
+func Load(getenv func(string) string) (Config, error) {
+	database, err := LoadDatabase(getenv)
+	if err != nil {
+		return Config{}, err
 	}
 
 	environment := valueOr(getenv, "ENVIRONMENT", "development")
@@ -94,6 +112,10 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	httpTimeout, err := parsePositiveDuration(getenv, "AUTH_HTTP_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
 	sessionCleanupInterval, err := parseDuration(getenv, "AUTH_SESSION_CLEANUP_INTERVAL", 5*time.Minute)
 	if err != nil {
 		return Config{}, err
@@ -114,10 +136,7 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	return Config{
-		Database: postgres.Config{
-			URL:  databaseURL,
-			Name: valueOr(getenv, "DATABASE_POOL_NAME", "default"),
-		},
+		Database: database,
 		HTTP: HTTPConfig{
 			Addr:            valueOr(getenv, "HTTP_ADDR", ":8080"),
 			ShutdownTimeout: shutdownTimeout,
@@ -145,6 +164,7 @@ func Load(getenv func(string) string) (Config, error) {
 			SessionTTL:             sessionTTL,
 			CookieSecure:           cookieSecure,
 			SessionCleanupInterval: sessionCleanupInterval,
+			HTTPTimeout:            httpTimeout,
 		},
 		Log: telemetry.LoggerConfig{
 			Level:       level,

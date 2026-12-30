@@ -14,8 +14,8 @@ of logs and test reports.
 - [ ] Read the same profile from the browser, API and MCP. The local IDs match.
 - [ ] Swap the API and MCP tokens. Reject both, plus insufficient scopes
   and machine clients calling personal endpoints.
-- [ ] Delete the project account. Both access tokens fail immediately, and a
-  new login cannot silently recreate the profile.
+- [ ] Future deletion flow: delete the project account. Both access tokens fail
+  immediately, and a new login cannot silently recreate the profile.
 
 ## Live ChatGPT refresh
 

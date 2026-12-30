@@ -16,14 +16,18 @@ generate:
 	go generate ./...
 
 check-generated:
-	@tmp=$$(mktemp); \
-	trap 'rm -f "$$tmp"' EXIT INT TERM; \
+	@set -eu; \
+	tmp=$$(mktemp); \
+	trap 'cp "$$tmp" "$(GENERATED_API)" 2>/dev/null || true; rm -f "$$tmp"' EXIT INT TERM; \
 	cp "$(GENERATED_API)" "$$tmp"; \
-	go generate ./...; \
-	cmp -s "$(GENERATED_API)" "$$tmp" || { \
+	if ! go generate ./...; then \
+		echo "OpenAPI generation failed" >&2; \
+		exit 1; \
+	fi; \
+	if ! cmp -s "$(GENERATED_API)" "$$tmp"; then \
 		echo "OpenAPI bindings are stale; run make generate" >&2; \
 		exit 1; \
-	}
+	fi
 
 test-postgres:
 	@set -eu; \

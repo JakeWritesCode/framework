@@ -3,6 +3,7 @@ package ingress
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
@@ -32,6 +33,21 @@ func (h *HTTP) writeProblem(w http.ResponseWriter, r *http.Request, p problem.Pr
 }
 
 func (h *HTTP) writeValidationError(w http.ResponseWriter, r *http.Request, status int, err error) {
+	var scopeErr *identity.ScopeError
+	if errors.As(err, &scopeErr) {
+		challenge := `Bearer error="insufficient_scope"`
+		if len(scopeErr.Required) > 0 {
+			challenge += `, scope="` + strings.Join(scopeErr.Required, " ") + `"`
+		}
+		w.Header().Set("WWW-Authenticate", challenge)
+		h.writeProblem(w, r, problem.New(http.StatusForbidden, "The access token lacks the required scope."))
+		return
+	}
+	if errors.Is(err, identity.ErrInsufficientScope) {
+		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope"`)
+		h.writeProblem(w, r, problem.New(http.StatusForbidden, "The access token lacks the required scope."))
+		return
+	}
 	switch status {
 	case http.StatusUnauthorized:
 		h.writeProblem(w, r, problem.New(http.StatusUnauthorized, "Authentication is required."))
