@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -24,6 +25,7 @@ import (
 	"example.com/you/framework/identity/authtest"
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
+	"example.com/you/framework/outbox"
 	"example.com/you/framework/postgres"
 	"example.com/you/framework/problem"
 	"example.com/you/framework/telemetry"
@@ -372,6 +374,9 @@ func TestHostRecordsPanicDenialAndToolOutcomeWithoutSecrets(t *testing.T) {
 		"framework_mcp_calls_total",
 		"framework_mcp_call_duration_seconds",
 		"framework_postgres_max_connections",
+		"framework_outbox_pending",
+		"framework_outbox_oldest_pending_age_seconds",
+		"framework_outbox_failed",
 	} {
 		if !strings.Contains(string(metricsBody), metric) {
 			t.Fatalf("admin metrics missing %q", metric)
@@ -1058,6 +1063,95 @@ func TestHostCleansExpiredSessions(t *testing.T) {
 	if active != 1 {
 		t.Fatalf("active sessions = %d, want 1", active)
 	}
+	cancel()
+	select {
+	case err := <-done:
+		stopped = true
+		if err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("host did not stop")
+	}
+}
+
+func TestHostSchedulesOutboxRelayAndStops(t *testing.T) {
+	dsn := newTestDatabase(t)
+	applyMigrations(t, dsn)
+	env := newHostTestEnv(t, dsn)
+	cfg := env.cfg
+	cfg.Outbox.RelayInterval = 10 * time.Millisecond
+	cfg.Outbox.PublishTimeout = time.Second
+
+	published := make(chan outbox.Envelope, 1)
+	h, err := newHost(context.Background(), cfg, hostOptions{
+		Logger: hostTestLogger(&syncBuffer{}),
+		OutboxPublisher: func(_ context.Context, envelope outbox.Envelope) error {
+			published <- envelope
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("create host: %v", err)
+	}
+	envelope, err := outbox.NewEnvelope(
+		"users.deleted.v1",
+		map[string]string{"user_id": hostTestUserID},
+		time.Now().UTC(),
+		"host-outbox-req",
+	)
+	if err != nil {
+		t.Fatalf("create outbox envelope: %v", err)
+	}
+	if err := pgx.BeginFunc(context.Background(), h.pool, func(tx pgx.Tx) error {
+		return outbox.Insert(context.Background(), tx, cfg.Outbox, envelope)
+	}); err != nil {
+		t.Fatalf("insert outbox event: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- h.serve(ctx)
+	}()
+	stopped := false
+	t.Cleanup(func() {
+		cancel()
+		if stopped {
+			return
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("serve: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("host did not stop")
+		}
+	})
+
+	select {
+	case got := <-published:
+		if got.ID != envelope.ID || got.CorrelationID != "host-outbox-req" {
+			t.Fatalf("published envelope = %+v, want id=%q correlation=host-outbox-req", got, envelope.ID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduled outbox relay did not publish event")
+	}
+	waitFor(t, "outbox event sent", func() bool {
+		var status string
+		err := h.pool.QueryRow(
+			context.Background(),
+			"SELECT status::text FROM outbox_events WHERE id = $1::uuid",
+			envelope.ID,
+		).Scan(&status)
+		return err == nil && status == "sent"
+	})
+	waitFor(t, "outbox publish metric", func() bool {
+		return counterValue(t, h.registry, "framework_outbox_publish_total", map[string]string{
+			"event_type": "users.deleted.v1", "outcome": "sent",
+		}) == 1
+	})
 	cancel()
 	select {
 	case err := <-done:

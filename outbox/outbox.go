@@ -24,12 +24,29 @@ const (
 	ModeLocalOnly Mode = "local_only"
 )
 
-const defaultLocalRetention = 7 * 24 * time.Hour
+const (
+	defaultLocalRetention = 7 * 24 * time.Hour
+	defaultRelayInterval  = time.Second
+	defaultRelayBatchSize = 20
+	defaultLeaseDuration  = 30 * time.Second
+	defaultPublishTimeout = 10 * time.Second
+	defaultBaseBackoff    = 5 * time.Second
+	defaultMaxBackoff     = 5 * time.Minute
+	defaultMaxAttempts    = 5
+)
 
-// Config configures outbox row status and local-only retention.
+// Config configures outbox insertion and relay defaults.
 type Config struct {
 	Mode           Mode
 	LocalRetention time.Duration
+
+	RelayInterval  time.Duration
+	RelayBatchSize int
+	LeaseDuration  time.Duration
+	PublishTimeout time.Duration
+	BaseBackoff    time.Duration
+	MaxBackoff     time.Duration
+	MaxAttempts    int
 }
 
 // ParseMode parses a configured outbox mode.
@@ -57,7 +74,66 @@ func Normalize(cfg Config) (Config, error) {
 	if cfg.LocalRetention == 0 {
 		cfg.LocalRetention = defaultLocalRetention
 	}
+	for name, value := range map[string]time.Duration{
+		"relay interval":  cfg.RelayInterval,
+		"lease duration":  cfg.LeaseDuration,
+		"publish timeout": cfg.PublishTimeout,
+		"base backoff":    cfg.BaseBackoff,
+		"max backoff":     cfg.MaxBackoff,
+	} {
+		if value < 0 {
+			return Config{}, fmt.Errorf("outbox: %s must not be negative", name)
+		}
+	}
+	if cfg.RelayInterval == 0 {
+		cfg.RelayInterval = defaultRelayInterval
+	}
+	if cfg.RelayBatchSize < 0 {
+		return Config{}, errors.New("outbox: relay batch size must not be negative")
+	}
+	if cfg.RelayBatchSize == 0 {
+		cfg.RelayBatchSize = defaultRelayBatchSize
+	}
+	if cfg.LeaseDuration == 0 {
+		cfg.LeaseDuration = defaultLeaseDuration
+	}
+	if cfg.PublishTimeout == 0 {
+		cfg.PublishTimeout = defaultPublishTimeout
+	}
+	if cfg.BaseBackoff == 0 {
+		cfg.BaseBackoff = defaultBaseBackoff
+	}
+	if cfg.MaxBackoff == 0 {
+		cfg.MaxBackoff = defaultMaxBackoff
+	}
+	if cfg.MaxBackoff < cfg.BaseBackoff {
+		return Config{}, errors.New("outbox: max backoff must not be shorter than base backoff")
+	}
+	if cfg.MaxAttempts < 0 {
+		return Config{}, errors.New("outbox: max attempts must not be negative")
+	}
+	if cfg.MaxAttempts == 0 {
+		cfg.MaxAttempts = defaultMaxAttempts
+	}
 	return cfg, nil
+}
+
+// RelayConfigFrom returns the normalized relay settings from cfg.
+func RelayConfigFrom(cfg Config) (RelayConfig, error) {
+	normalized, err := Normalize(cfg)
+	if err != nil {
+		return RelayConfig{}, err
+	}
+	return RelayConfig{
+		WorkerID:         "outbox",
+		BatchSize:        normalized.RelayBatchSize,
+		LeaseDuration:    normalized.LeaseDuration,
+		PublishTimeout:   normalized.PublishTimeout,
+		BaseBackoff:      normalized.BaseBackoff,
+		MaxBackoff:       normalized.MaxBackoff,
+		MaxAttempts:      normalized.MaxAttempts,
+		IntervalDuration: normalized.RelayInterval,
+	}, nil
 }
 
 // Envelope is the versioned event envelope stored in the outbox and delivered
@@ -141,8 +217,8 @@ func Insert(ctx context.Context, tx pgx.Tx, cfg Config, envelope Envelope) error
 	if _, err := tx.Exec(
 		ctx,
 		`INSERT INTO outbox_events
-			(id, type, payload, correlation_id, occurred_at, status, expires_at)
-		 VALUES ($1::uuid, $2, $3::jsonb, $4, $5, $6, $7)`,
+			(id, type, payload, correlation_id, occurred_at, available_at, status, expires_at)
+		 VALUES ($1::uuid, $2, $3::jsonb, $4, $5, $5, $6, $7)`,
 		envelope.ID,
 		envelope.Type,
 		string(envelope.Payload),

@@ -18,33 +18,37 @@ import (
 	"example.com/you/framework/identity"
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
+	"example.com/you/framework/outbox"
 	"example.com/you/framework/postgres"
 	"example.com/you/framework/telemetry"
 )
 
 type hostOptions struct {
-	Logger        *slog.Logger
-	Registry      *prometheus.Registry
-	HTTPListener  net.Listener
-	AdminListener net.Listener
-	ExtraRoutes   func(chi.Router)
+	Logger          *slog.Logger
+	Registry        *prometheus.Registry
+	HTTPListener    net.Listener
+	AdminListener   net.Listener
+	ExtraRoutes     func(chi.Router)
+	OutboxPublisher outbox.PublishFunc
 }
 
 type host struct {
-	cfg           config.Config
-	logger        *slog.Logger
-	registry      *prometheus.Registry
-	pool          *pgxpool.Pool
-	httpServer    *http.Server
-	adminServer   *http.Server
-	httpListener  net.Listener
-	adminListener net.Listener
-	httpAddr      string
-	adminAddr     string
-	mcpResource   string
-	auth          *identity.Service
-	tokens        *identity.AccessTokens
-	draining      atomic.Bool
+	cfg             config.Config
+	logger          *slog.Logger
+	registry        *prometheus.Registry
+	pool            *pgxpool.Pool
+	httpServer      *http.Server
+	adminServer     *http.Server
+	httpListener    net.Listener
+	adminListener   net.Listener
+	httpAddr        string
+	adminAddr       string
+	mcpResource     string
+	auth            *identity.Service
+	tokens          *identity.AccessTokens
+	outbox          *outbox.Relay
+	outboxPublisher outbox.PublishFunc
+	draining        atomic.Bool
 }
 
 func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, error) {
@@ -84,15 +88,26 @@ func newHost(ctx context.Context, cfg config.Config, opts hostOptions) (*host, e
 		return nil, err
 	}
 
+	relay, err := outbox.NewRelay(
+		pool,
+		cfg.Outbox,
+		logger.With("app", "outbox"),
+		metrics.outbox,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create outbox relay: %w", err)
+	}
 	h := &host{
-		cfg:           cfg,
-		logger:        logger,
-		registry:      registry,
-		pool:          pool,
-		httpListener:  httpListener,
-		adminListener: adminListener,
-		httpAddr:      httpListener.Addr().String(),
-		adminAddr:     adminListener.Addr().String(),
+		cfg:             cfg,
+		logger:          logger,
+		registry:        registry,
+		pool:            pool,
+		httpListener:    httpListener,
+		adminListener:   adminListener,
+		httpAddr:        httpListener.Addr().String(),
+		adminAddr:       adminListener.Addr().String(),
+		outbox:          relay,
+		outboxPublisher: opts.OutboxPublisher,
 	}
 	router, err := h.buildRouter(ctx, opts, metrics.mcp)
 	if err != nil {
@@ -151,6 +166,11 @@ func (h *host) serve(ctx context.Context) error {
 			h.runSessionCleanup(workerCtx, interval)
 		}()
 	}
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		h.outbox.Run(workerCtx, h.outboxPublisher)
+	}()
 
 	type serveResult struct {
 		name string

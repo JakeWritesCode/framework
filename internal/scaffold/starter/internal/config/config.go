@@ -140,7 +140,40 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	outboxConfig, err := outbox.Normalize(outbox.Config{Mode: outboxMode, LocalRetention: outboxRetention})
+	relayInterval, err := parsePositiveDuration(getenv, "OUTBOX_RELAY_INTERVAL", time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	leaseDuration, err := parsePositiveDuration(getenv, "OUTBOX_LEASE_DURATION", 30*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	publishTimeout, err := parsePositiveDuration(getenv, "OUTBOX_PUBLISH_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	maxAttempts, err := parsePositiveInt(getenv, "OUTBOX_MAX_ATTEMPTS", 5)
+	if err != nil {
+		return Config{}, err
+	}
+	baseBackoff, err := parsePositiveDuration(getenv, "OUTBOX_BASE_BACKOFF", 5*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	maxBackoff, err := parsePositiveDuration(getenv, "OUTBOX_MAX_BACKOFF", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	outboxConfig, err := outbox.Normalize(outbox.Config{
+		Mode:           outboxMode,
+		LocalRetention: outboxRetention,
+		RelayInterval:  relayInterval,
+		LeaseDuration:  leaseDuration,
+		PublishTimeout: publishTimeout,
+		MaxAttempts:    maxAttempts,
+		BaseBackoff:    baseBackoff,
+		MaxBackoff:     maxBackoff,
+	})
 	if err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
 	}
@@ -189,6 +222,21 @@ func Load(getenv func(string) string) (Config, error) {
 			Environment: environment,
 		},
 	}, nil
+}
+
+func parsePositiveInt(getenv func(string) string, key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("config: parse %s: %w", key, err)
+	}
+	if value <= 0 {
+		return 0, fmt.Errorf("config: %s must be positive", key)
+	}
+	return value, nil
 }
 
 func parsePositiveDuration(getenv func(string) string, key string, fallback time.Duration) (time.Duration, error) {

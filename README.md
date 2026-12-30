@@ -47,7 +47,9 @@ http://127.0.0.1:8080/auth/login?return=/v1/users/me
 Plain `http://127.0.0.1:8080/auth/login` lands on `/` after sign-in. `/healthz`
 checks the process and `/readyz` requires the migrated schema. Account deletion
 writes `users.deleted.v1` to the outbox: `OUTBOX_MODE=pending` is the example
-default, while `OUTBOX_MODE=local_only` records bounded local-only rows. Stop `serve`
+default, while `OUTBOX_MODE=local_only` records bounded local-only rows. The
+host schedules an outbox relay pass; pending rows wait until a publisher is
+configured, while queue depth, oldest pending age and failures are reported. Stop `serve`
 with SIGTERM or Ctrl-C so in-flight requests drain; `docker compose down`
 stops Postgres without deleting its volume.
 
