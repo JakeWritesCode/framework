@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress"
@@ -39,4 +40,9 @@ func New(pool *pgxpool.Pool, _ Config) (*App, error) {
 // Routes mounts the users HTTP routes on the host router.
 func (a *App) Routes(router chi.Router) {
 	a.handlers.Routes(router)
+}
+
+// RegisterTools registers the users tools on the host's shared MCP server.
+func (a *App) RegisterTools(server *mcp.Server) {
+	a.handlers.RegisterTools(server)
 }

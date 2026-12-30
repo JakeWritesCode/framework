@@ -15,6 +15,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
 	"example.com/you/framework/apptest"
 	"example.com/you/framework/identity"
@@ -24,33 +27,80 @@ import (
 	"example.com/you/framework/problem"
 )
 
-const testUserID = "11111111-1111-4111-8111-111111111111"
+const (
+	testUserID        = "11111111-1111-4111-8111-111111111111"
+	testIssuer        = "https://issuer.example.test/oidc"
+	testMCPToken      = "test-mcp-token"
+	testAllowedOrigin = "https://chatgpt.com"
+)
 
 type fixture struct {
 	pool    *pgxpool.Pool
 	service *domain.Service
 	schema  string
 	router  chi.Router
+	server  *httptest.Server
+	baseURL string
 	actor   identity.Actor
 }
 
 func withUsers(t *testing.T, fn func(*fixture)) {
 	t.Helper()
 	apptest.WithPostgres(t, migrations.Files, func(db apptest.Postgres) {
+		server := httptest.NewUnstartedServer(nil)
+		baseURL := "http://" + server.Listener.Addr().String()
+		listenerOpen := true
+		defer func() {
+			if listenerOpen {
+				_ = server.Listener.Close()
+			}
+		}()
+
 		app, err := New(db.Pool, Config{})
 		if err != nil {
 			t.Fatalf("create users app: %v", err)
 		}
 		router := chi.NewRouter()
 		app.Routes(router)
+
+		mcpServer := mcp.NewServer(&mcp.Implementation{Name: "framework-test", Version: "0.0.1"}, nil)
+		app.RegisterTools(mcpServer)
+		err = identity.MountMCP(router, mcpServer, identity.MCPConfig{
+			Issuer:         testIssuer,
+			Resource:       baseURL + "/mcp",
+			AllowedOrigins: []string{testAllowedOrigin},
+			Verifier:       testMCPVerifier,
+		})
+		if err != nil {
+			t.Fatalf("mount MCP: %v", err)
+		}
+
+		server.Config.Handler = router
+		server.Start()
+		listenerOpen = false
+		t.Cleanup(server.Close)
+
 		fn(&fixture{
 			pool:    db.Pool,
 			service: app.users,
 			schema:  db.Schema,
 			router:  router,
+			server:  server,
+			baseURL: baseURL,
 			actor:   identity.Actor{UserID: testUserID},
 		})
 	})
+}
+
+func testMCPVerifier(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+	if token != testMCPToken {
+		return nil, auth.ErrInvalidToken
+	}
+	return &auth.TokenInfo{
+		UserID:     testUserID,
+		Scopes:     []string{identity.MCPScopeProfileRead},
+		Expiration: time.Now().Add(time.Hour),
+	}, nil
 }
 
 func (f *fixture) Do(t *testing.T, method, path string, authenticated bool) *httptest.ResponseRecorder {
@@ -117,6 +167,43 @@ func (f *fixture) BackendPID(t *testing.T) int {
 
 func (f *fixture) Me(ctx context.Context, actor identity.Actor) (domain.Profile, error) {
 	return f.service.Me(ctx, actor)
+}
+
+func (f *fixture) ConnectMCP(t *testing.T) *mcp.ClientSession {
+	t.Helper()
+	transport := &mcp.StreamableClientTransport{
+		Endpoint: f.baseURL + "/mcp",
+		HTTPClient: &http.Client{
+			Transport: bearerTransport{base: http.DefaultTransport, token: testMCPToken},
+		},
+		DisableStandaloneSSE: true,
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "framework-test-client", Version: "0.0.1"}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		t.Fatalf("connect MCP client: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = session.Close()
+	})
+	return session
+}
+
+type bearerTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "Bearer "+t.token)
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
 }
 
 func (f *fixture) WantProfile(t *testing.T, actor identity.Actor, displayName string) domain.Profile {
@@ -298,6 +385,274 @@ func wantProblem(
 		t.Fatal("problem detail is empty")
 	}
 	return p
+}
+
+func TestHTTPAndMCPReturnSameProfile(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+
+		rec := f.GetMe(t)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HTTP status = %d, want %d; body: %s", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		var httpProfile api.Profile
+		if err := json.Unmarshal(rec.Body.Bytes(), &httpProfile); err != nil {
+			t.Fatalf("decode HTTP profile: %v", err)
+		}
+
+		session := f.ConnectMCP(t)
+		tools, err := session.ListTools(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("list MCP tools: %v", err)
+		}
+		var tool *mcp.Tool
+		for _, candidate := range tools.Tools {
+			if candidate.Name == "get_my_profile" {
+				tool = candidate
+				break
+			}
+		}
+		if tool == nil {
+			t.Fatal("get_my_profile tool was not registered")
+		}
+		if marker, _ := tool.Meta["openai/profile"].(bool); !marker {
+			t.Fatalf("openai/profile marker = %v, want true", tool.Meta["openai/profile"])
+		}
+		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
+			t.Fatalf("tool annotations = %+v, want readOnlyHint", tool.Annotations)
+		}
+		if tool.OutputSchema == nil {
+			t.Fatal("tool output schema is missing")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_my_profile"})
+		if err != nil {
+			t.Fatalf("call get_my_profile: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("get_my_profile returned tool error: %s", toolResultText(result))
+		}
+		toolProfile := decodeToolProfile(t, result)
+		if toolProfile.ID != httpProfile.Id {
+			t.Fatalf("tool ID = %q, HTTP ID = %q", toolProfile.ID, httpProfile.Id)
+		}
+		if httpProfile.Name == nil || toolProfile.Name != *httpProfile.Name {
+			t.Fatalf("tool name = %q, HTTP name = %v", toolProfile.Name, httpProfile.Name)
+		}
+	})
+}
+
+func TestMCPProfileToolCannotSelectAnotherUser(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		other := identity.Actor{UserID: "22222222-2222-4222-8222-222222222222"}
+		f.SeedProfile(t, other, "Grace Hopper")
+
+		session := f.ConnectMCP(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "get_my_profile",
+			Arguments: map[string]any{"user_id": other.UserID},
+		})
+		if err == nil && (result == nil || !result.IsError) {
+			if result != nil {
+				t.Fatalf("tool accepted a user selector and returned %s", toolResultText(result))
+			}
+			t.Fatal("tool accepted a user selector")
+		}
+
+		result, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "get_my_profile"})
+		if err != nil {
+			t.Fatalf("call get_my_profile: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("get_my_profile returned tool error: %s", toolResultText(result))
+		}
+		profile := decodeToolProfile(t, result)
+		if profile.ID != testUserID {
+			t.Fatalf("tool returned ID %q, want authenticated user %q", profile.ID, testUserID)
+		}
+		if profile.ID == other.UserID || profile.Name == "Grace Hopper" {
+			t.Fatalf("tool returned another user's profile: %+v", profile)
+		}
+	})
+}
+
+func TestMCPMissingCredentialsChallengePointsToMetadata(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.baseURL+"/mcp", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("build MCP request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := f.server.Client().Do(req)
+		if err != nil {
+			t.Fatalf("request MCP without credentials: %v", err)
+		}
+		defer func() {
+			_ = resp.Body.Close()
+		}()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+		}
+
+		challenges, err := oauthex.ParseWWWAuthenticate(resp.Header.Values("WWW-Authenticate"))
+		if err != nil {
+			t.Fatalf("parse WWW-Authenticate: %v", err)
+		}
+		var metadataURL string
+		for _, challenge := range challenges {
+			if challenge.Scheme == "bearer" {
+				metadataURL = challenge.Params["resource_metadata"]
+				break
+			}
+		}
+		if metadataURL == "" {
+			t.Fatalf("WWW-Authenticate = %q, want resource_metadata", resp.Header.Values("WWW-Authenticate"))
+		}
+
+		metadataResp, err := f.server.Client().Get(metadataURL)
+		if err != nil {
+			t.Fatalf("get resource metadata %s: %v", metadataURL, err)
+		}
+		defer func() {
+			_ = metadataResp.Body.Close()
+		}()
+		if metadataResp.StatusCode != http.StatusOK {
+			t.Fatalf("metadata status = %d, want %d", metadataResp.StatusCode, http.StatusOK)
+		}
+		var metadata oauthex.ProtectedResourceMetadata
+		if err := json.NewDecoder(metadataResp.Body).Decode(&metadata); err != nil {
+			t.Fatalf("decode resource metadata: %v", err)
+		}
+		if metadata.Resource != f.baseURL+"/mcp" {
+			t.Fatalf("metadata resource = %q, want %q", metadata.Resource, f.baseURL+"/mcp")
+		}
+		if len(metadata.AuthorizationServers) != 1 || metadata.AuthorizationServers[0] != testIssuer {
+			t.Fatalf("metadata authorization servers = %v, want [%s]", metadata.AuthorizationServers, testIssuer)
+		}
+		if !contains(metadata.ScopesSupported, identity.MCPScopeProfileRead) ||
+			!contains(metadata.ScopesSupported, identity.MCPScopeOfflineAccess) {
+			t.Fatalf("metadata scopes = %v, want profile:read and offline_access", metadata.ScopesSupported)
+		}
+
+		aliasResp, err := f.server.Client().Get(f.baseURL + "/.well-known/oauth-protected-resource")
+		if err != nil {
+			t.Fatalf("get root metadata alias: %v", err)
+		}
+		defer func() {
+			_ = aliasResp.Body.Close()
+		}()
+		if aliasResp.StatusCode != http.StatusOK {
+			t.Fatalf("root metadata status = %d, want %d", aliasResp.StatusCode, http.StatusOK)
+		}
+	})
+}
+
+func TestMCPDisallowedOriginIsRejected(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.baseURL+"/mcp", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("build MCP request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+testMCPToken)
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := f.server.Client().Do(req)
+		if err != nil {
+			t.Fatalf("request MCP with disallowed Origin: %v", err)
+		}
+		defer func() {
+			_ = resp.Body.Close()
+		}()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusForbidden)
+		}
+		if contentType := resp.Header.Get("Content-Type"); contentType != problem.ContentType {
+			t.Fatalf("Content-Type = %q, want %q", contentType, problem.ContentType)
+		}
+		var p problem.Problem
+		if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+			t.Fatalf("decode problem response: %v", err)
+		}
+		if p.Type != problem.TypeForbidden || p.Status != http.StatusForbidden {
+			t.Fatalf("problem = %+v, want forbidden 403", p)
+		}
+	})
+}
+
+func TestMCPDomainErrorReturnsSafeToolResult(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		session := f.ConnectMCP(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_my_profile"})
+		if err != nil {
+			t.Fatalf("call get_my_profile: %v", err)
+		}
+		if !result.IsError {
+			t.Fatalf("expected tool error result, got %+v", result)
+		}
+		text := toolResultText(result)
+		if !strings.Contains(text, "profile not found") {
+			t.Fatalf("tool error = %q, want safe profile not found", text)
+		}
+		for _, leaked := range []string{"users: me", "query profile", "SQLSTATE", "profiles"} {
+			if strings.Contains(text, leaked) {
+				t.Fatalf("tool error leaked %q: %s", leaked, text)
+			}
+		}
+	})
+}
+
+type toolProfile struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func decodeToolProfile(t *testing.T, result *mcp.CallToolResult) toolProfile {
+	t.Helper()
+	if result.StructuredContent == nil {
+		t.Fatalf("tool result has no structured content: %s", toolResultText(result))
+	}
+	data, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structured content: %v", err)
+	}
+	var profile toolProfile
+	if err := json.Unmarshal(data, &profile); err != nil {
+		t.Fatalf("decode structured content %s: %v", data, err)
+	}
+	return profile
+}
+
+func toolResultText(result *mcp.CallToolResult) string {
+	var text strings.Builder
+	for _, content := range result.Content {
+		if block, ok := content.(*mcp.TextContent); ok {
+			text.WriteString(block.Text)
+		}
+	}
+	return text.String()
+}
+
+func contains(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 func assertSchemasRemoved(t *testing.T, schemas []string) {
