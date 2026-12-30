@@ -14,6 +14,7 @@ type LoggerConfig struct {
 	Service     string
 	Version     string
 	Environment string
+	Role        string
 	Output      io.Writer
 }
 
@@ -30,9 +31,13 @@ func NewLogger(cfg LoggerConfig) *slog.Logger {
 	} else {
 		handler = slog.NewTextHandler(output, opts)
 	}
-	return slog.New(handler).With(
+	attrs := []any{
 		"service", cfg.Service,
 		"version", cfg.Version,
 		"environment", cfg.Environment,
-	)
+	}
+	if cfg.Role != "" {
+		attrs = append(attrs, "role", cfg.Role)
+	}
+	return slog.New(handler).With(attrs...)
 }

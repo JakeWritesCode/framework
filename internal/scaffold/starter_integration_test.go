@@ -6,20 +6,28 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"example.com/you/framework/identity"
+	"example.com/you/framework/identity/authtest"
 	"example.com/you/framework/postgres"
+	"example.com/you/framework/telemetry"
 )
 
 func TestGeneratedProjectFromLocalProxy(t *testing.T) {
@@ -116,6 +124,15 @@ func TestGeneratedProjectFromLocalProxy(t *testing.T) {
 	runTestCommand(t, ctx, projectDir, migrationEnv, "go", "run", "./cmd/server", "migrate")
 	assertMigratedSchema(t, ctx, testURL.String())
 
+	rabbitURL := os.Getenv("FRAMEWORK_TEST_RABBIT_URL")
+	if rabbitURL == "" {
+		if os.Getenv("FRAMEWORK_REQUIRE_RABBIT") == "1" {
+			t.Fatal("FRAMEWORK_TEST_RABBIT_URL is required when FRAMEWORK_REQUIRE_RABBIT=1")
+		}
+		t.Skip("FRAMEWORK_TEST_RABBIT_URL is not set; run make test-starter")
+	}
+	runProcessSplitScenario(t, ctx, projectDir, baseEnv, testURL.String(), rabbitURL)
+
 	apiBefore, err := os.ReadFile(filepath.Join(projectDir, "internal/users/internal/ingress/api/api.gen.go"))
 	if err != nil {
 		t.Fatalf("read generated bindings before regeneration: %v", err)
@@ -137,8 +154,8 @@ func TestGeneratedProjectFromLocalProxy(t *testing.T) {
 		"GONOSUMDB":                   "*",
 		"FRAMEWORK_REQUIRE_POSTGRES":  "1",
 		"FRAMEWORK_TEST_DATABASE_URL": adminDSN,
-		"FRAMEWORK_REQUIRE_RABBIT":    "",
-		"FRAMEWORK_TEST_RABBIT_URL":   "",
+		"FRAMEWORK_REQUIRE_RABBIT":    os.Getenv("FRAMEWORK_REQUIRE_RABBIT"),
+		"FRAMEWORK_TEST_RABBIT_URL":   rabbitURL,
 	})
 	runTestCommand(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "./...")
 
@@ -222,7 +239,7 @@ func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
 	}
 	for _, required := range []string{
 		"cmd/server/main.go",
-		"cmd/progress/main.go",
+		"cmd/server/worker.go",
 		"internal/users/app.go",
 		"internal/users/openapi.yaml",
 		"internal/users/users_test.go",
@@ -540,8 +557,8 @@ func TestAddUsersToExistingModulePreservesDataAndConflicts(t *testing.T) {
 			t.Errorf("existing file %s was modified", relative)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(projectDir, "cmd", "progress", "main.go")); !os.IsNotExist(err) {
-		t.Errorf("add users should not add cmd/progress host files: %v", err)
+	if _, err := os.Stat(filepath.Join(projectDir, "cmd", "server", "worker.go")); !os.IsNotExist(err) {
+		t.Errorf("add users should not add cmd/server host files: %v", err)
 	}
 	runTestCommand(t, ctx, projectDir, baseEnv, "go", "build", "./...")
 
@@ -1570,5 +1587,438 @@ func main() {
 `
 	if err := os.WriteFile(path, []byte(code), 0o644); err != nil {
 		t.Fatalf("write checkmigrations command: %v", err)
+	}
+}
+
+type generatedProcess struct {
+	t       *testing.T
+	name    string
+	cmd     *exec.Cmd
+	logFile *os.File
+	logPath string
+	waitCh  chan error
+	stopped bool
+}
+
+func startGeneratedProcess(
+	t *testing.T,
+	projectDir, binary, subcommand string,
+	env []string,
+	name string,
+) *generatedProcess {
+	t.Helper()
+	logFile, err := os.CreateTemp(t.TempDir(), name+"-*.log")
+	if err != nil {
+		t.Fatalf("create %s log: %v", name, err)
+	}
+	cmd := exec.Command(binary, subcommand)
+	cmd.Dir = projectDir
+	cmd.Env = env
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		t.Fatalf("start %s: %v", name, err)
+	}
+	process := &generatedProcess{
+		t:       t,
+		name:    name,
+		cmd:     cmd,
+		logFile: logFile,
+		logPath: logFile.Name(),
+		waitCh:  make(chan error, 1),
+	}
+	go func() { process.waitCh <- cmd.Wait() }()
+	t.Cleanup(func() {
+		if process.stopped {
+			return
+		}
+		_ = cmd.Process.Kill()
+		select {
+		case <-process.waitCh:
+		case <-time.After(3 * time.Second):
+		}
+		_ = logFile.Close()
+	})
+	return process
+}
+
+func (p *generatedProcess) stop() error {
+	p.t.Helper()
+	if p.stopped {
+		return nil
+	}
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		return fmt.Errorf("signal %s: %w", p.name, err)
+	}
+	select {
+	case err := <-p.waitCh:
+		p.stopped = true
+		_ = p.logFile.Close()
+		return err
+	case <-time.After(8 * time.Second):
+		_ = p.cmd.Process.Kill()
+		<-p.waitCh
+		p.stopped = true
+		_ = p.logFile.Close()
+		return fmt.Errorf("%s did not stop after SIGTERM", p.name)
+	}
+}
+
+func (p *generatedProcess) logs() []map[string]any {
+	records, err := readGeneratedLogFile(p.logPath)
+	if err != nil {
+		p.t.Fatalf("read %s log: %v", p.name, err)
+	}
+	return records
+}
+
+func readGeneratedLogFile(path string) ([]map[string]any, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var records []map[string]any
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			// A concurrent writer may be in the middle of a line.
+			continue
+		}
+		records = append(records, record)
+	}
+	return records, nil
+}
+
+func waitForIntegration(t *testing.T, description string, timeout time.Duration, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if check() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", description)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func freeLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatalf("release loopback port: %v", err)
+	}
+	return addr
+}
+
+func findGeneratedLog(records []map[string]any, match func(map[string]any) bool) map[string]any {
+	for _, record := range records {
+		if match(record) {
+			return record
+		}
+	}
+	return nil
+}
+
+func runProcessSplitScenario(t *testing.T, ctx context.Context, projectDir string, baseEnv []string, testURL, rabbitURL string) {
+	t.Helper()
+	provider := authtest.New("g15-web", "g15-web-secret")
+	t.Cleanup(provider.Close)
+	suffix := randomSuffix(t)
+	exchange := "g15.events." + suffix
+	queue := "progress.users.deleted." + suffix
+	apiAudience := "https://api.g15.test/v1"
+	mcpResource := "https://mcp.g15.test/mcp"
+	correlationID := "g15-delete-" + suffix
+	serviceName := "g15-service"
+	deleteUserID := "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+	binary := filepath.Join(t.TempDir(), "server")
+	build := exec.CommandContext(ctx, "go", "build", "-o", binary, "./cmd/server")
+	build.Dir = projectDir
+	build.Env = baseEnv
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build generated server: %v\n%s", err, output)
+	}
+
+	apiAddr := freeLoopbackAddr(t)
+	apiAdminAddr := freeLoopbackAddr(t)
+	apiEnv := commandEnv(map[string]string{
+		"PATH":                     os.Getenv("PATH"),
+		"DATABASE_URL":             testURL,
+		"API_DATABASE_MAX_CONNS":   "3",
+		"HTTP_ADDR":                apiAddr,
+		"ADMIN_ADDR":               apiAdminAddr,
+		"API_AUDIENCE":             apiAudience,
+		"API_ALLOWED_CLIENTS":      "g15-api-client",
+		"MCP_ISSUER":               provider.Issuer,
+		"MCP_RESOURCE":             mcpResource,
+		"MCP_ALLOWED_CLIENTS":      "g15-mcp-client",
+		"AUTH_ISSUER":              provider.Issuer,
+		"AUTH_CLIENT_ID":           provider.ClientID,
+		"AUTH_CLIENT_SECRET":       provider.ClientSecret,
+		"AUTH_REDIRECT_URL":        "http://127.0.0.1/auth/callback",
+		"AUTH_LOGOUT_REDIRECT_URL": "http://127.0.0.1/",
+		"AUTH_COOKIE_SECURE":       "false",
+		"AUTH_HTTP_TIMEOUT":        "2s",
+		"RABBIT_URL":               rabbitURL,
+		"RABBIT_EXCHANGE":          exchange,
+		"RABBIT_EXPECTED_BINDINGS": queue + ":users.deleted.v1",
+		"OUTBOX_RELAY_INTERVAL":    "50ms",
+		"OUTBOX_BASE_BACKOFF":      "50ms",
+		"OUTBOX_MAX_BACKOFF":       "200ms",
+		"OUTBOX_PUBLISH_TIMEOUT":   "2s",
+		"SHUTDOWN_TIMEOUT":         "5s",
+		"SERVICE_NAME":             serviceName,
+		"APP_VERSION":              "g15",
+		"ENVIRONMENT":              "test",
+		"LOG_LEVEL":                "info",
+		"LOG_FORMAT":               "json",
+	})
+	api := startGeneratedProcess(t, projectDir, binary, "serve", apiEnv, "api")
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	idleAdminAddr := freeLoopbackAddr(t)
+	idleWorkerEnv := commandEnv(map[string]string{
+		"PATH":                      os.Getenv("PATH"),
+		"DATABASE_URL":              testURL,
+		"WORKER_DATABASE_MAX_CONNS": "2",
+		"WORKER_ADMIN_ADDR":         idleAdminAddr,
+		"SHUTDOWN_TIMEOUT":          "5s",
+		"SERVICE_NAME":              serviceName,
+		"APP_VERSION":               "g15",
+		"ENVIRONMENT":               "test",
+		"LOG_LEVEL":                 "info",
+		"LOG_FORMAT":                "json",
+	})
+	idleWorker := startGeneratedProcess(t, projectDir, binary, "worker", idleWorkerEnv, "idle-worker")
+	waitForIntegration(t, "idle worker healthy without Rabbit or OIDC", 10*time.Second, func() bool {
+		for _, path := range []string{"/healthz", "/readyz"} {
+			resp, err := client.Get("http://" + idleAdminAddr + path)
+			if err != nil {
+				return false
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return false
+			}
+		}
+		return true
+	})
+	if err := idleWorker.stop(); err != nil {
+		t.Fatalf("stop idle worker: %v", err)
+	}
+
+	workerAdminAddr := freeLoopbackAddr(t)
+	workerEnv := commandEnv(map[string]string{
+		"PATH":                      os.Getenv("PATH"),
+		"DATABASE_URL":              testURL,
+		"WORKER_DATABASE_MAX_CONNS": "2",
+		"WORKER_ADMIN_ADDR":         workerAdminAddr,
+		"RABBIT_URL":                rabbitURL,
+		"RABBIT_EXCHANGE":           exchange,
+		"PROGRESS_QUEUE":            queue,
+		"SHUTDOWN_TIMEOUT":          "5s",
+		"SERVICE_NAME":              serviceName,
+		"APP_VERSION":               "g15",
+		"ENVIRONMENT":               "test",
+		"LOG_LEVEL":                 "info",
+		"LOG_FORMAT":                "json",
+	})
+	worker := startGeneratedProcess(t, projectDir, binary, "worker", workerEnv, "worker")
+
+	waitForIntegration(t, "API ready", 10*time.Second, func() bool {
+		resp, err := client.Get("http://" + apiAddr + "/readyz")
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	})
+	waitForIntegration(t, "worker admin ready", 10*time.Second, func() bool {
+		resp, err := client.Get("http://" + workerAdminAddr + "/readyz")
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	})
+	waitForIntegration(t, "worker subscription registered", 10*time.Second, func() bool {
+		return findGeneratedLog(worker.logs(), func(record map[string]any) bool {
+			return record["msg"] == "worker starting" &&
+				record["role"] == "worker" &&
+				record["subscriptions"] == float64(1)
+		}) != nil && findGeneratedLog(worker.logs(), func(record map[string]any) bool {
+			return record["msg"] == "worker listener started" &&
+				record["role"] == "worker" &&
+				record["queue"] == queue
+		}) != nil
+	})
+
+	workerMetricsResp, err := client.Get("http://" + workerAdminAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("scrape worker metrics: %v", err)
+	}
+	workerMetricsBody, _ := io.ReadAll(workerMetricsResp.Body)
+	_ = workerMetricsResp.Body.Close()
+	workerMetrics := string(workerMetricsBody)
+	if !strings.Contains(workerMetrics, "framework_postgres_max_connections{name=\"default\"} 2") {
+		t.Fatalf("worker metrics missing configured pool limit:\n%s", workerMetrics)
+	}
+	if strings.Contains(workerMetrics, "framework_http_requests_total") {
+		t.Fatalf("worker metrics include API HTTP instruments:\n%s", workerMetrics)
+	}
+	apiMetricsResp, err := client.Get("http://" + apiAdminAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("scrape API metrics: %v", err)
+	}
+	apiMetricsBody, _ := io.ReadAll(apiMetricsResp.Body)
+	_ = apiMetricsResp.Body.Close()
+	if !strings.Contains(string(apiMetricsBody), "framework_http_requests_total") {
+		t.Fatalf("API metrics missing HTTP instruments:\n%s", apiMetricsBody)
+	}
+
+	conn, err := pgx.Connect(ctx, testURL)
+	if err != nil {
+		t.Fatalf("connect generated project database: %v", err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	if _, err := conn.Exec(ctx,
+		"INSERT INTO profiles (id, display_name) VALUES ($1::uuid, 'Grace Hopper')",
+		deleteUserID,
+	); err != nil {
+		t.Fatalf("seed profile: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		"INSERT INTO identity_bindings (issuer, subject, user_id) VALUES ($1, $2, $3::uuid)",
+		provider.Issuer, "g15-subject", deleteUserID,
+	); err != nil {
+		t.Fatalf("seed binding: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		"INSERT INTO progress (user_id, completed) VALUES ($1::uuid, 99)",
+		deleteUserID,
+	); err != nil {
+		t.Fatalf("seed progress: %v", err)
+	}
+
+	// Stop the worker after its queue is bound. The durable queue keeps the
+	// event until the worker restarts.
+	if err := worker.stop(); err != nil {
+		t.Fatalf("stop worker after queue bound: %v", err)
+	}
+
+	token := provider.MintAccessToken(
+		"g15-subject",
+		"g15-api-client",
+		apiAudience,
+		[]string{identity.APIScopeProfileWrite},
+		time.Now().Add(time.Hour),
+	)
+	deleteReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://"+apiAddr+"/v1/users/me", nil)
+	if err != nil {
+		t.Fatalf("build delete request: %v", err)
+	}
+	deleteReq.Header.Set("Authorization", "Bearer "+token)
+	deleteReq.Header.Set(telemetry.RequestIDHeader, correlationID)
+	deleteResp, err := client.Do(deleteReq)
+	if err != nil {
+		t.Fatalf("delete user over HTTP: %v", err)
+	}
+	deleteBody, _ := io.ReadAll(deleteResp.Body)
+	_ = deleteResp.Body.Close()
+	if deleteResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete status = %d, body = %s", deleteResp.StatusCode, deleteBody)
+	}
+	if got := deleteResp.Header.Get(telemetry.RequestIDHeader); got != correlationID {
+		t.Fatalf("delete response request ID = %q, want %q", got, correlationID)
+	}
+
+	waitForIntegration(t, "outbox event published to durable queue", 10*time.Second, func() bool {
+		var status string
+		err := conn.QueryRow(ctx,
+			"SELECT status::text FROM outbox_events WHERE correlation_id = $1",
+			correlationID,
+		).Scan(&status)
+		return err == nil && status == "sent"
+	})
+	var progressRows int
+	if err := conn.QueryRow(ctx,
+		"SELECT count(*) FROM progress WHERE user_id = $1::uuid", deleteUserID,
+	).Scan(&progressRows); err != nil {
+		t.Fatalf("count progress with worker stopped: %v", err)
+	}
+	if progressRows != 1 {
+		t.Fatalf("progress rows with worker stopped = %d, want 1", progressRows)
+	}
+	healthResp, err := client.Get("http://" + apiAddr + "/healthz")
+	if err != nil {
+		t.Fatalf("API availability after delete: %v", err)
+	}
+	_ = healthResp.Body.Close()
+	if healthResp.StatusCode != http.StatusOK {
+		t.Fatalf("API health after delete = %d, want 200", healthResp.StatusCode)
+	}
+
+	restartedWorker := startGeneratedProcess(t, projectDir, binary, "worker", workerEnv, "worker-restarted")
+	waitForIntegration(t, "queued progress consumed after worker restart", 10*time.Second, func() bool {
+		var count int
+		err := conn.QueryRow(ctx,
+			"SELECT count(*) FROM progress WHERE user_id = $1::uuid", deleteUserID,
+		).Scan(&count)
+		return err == nil && count == 0
+	})
+	restartedMetricsResp, err := client.Get("http://" + workerAdminAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("scrape restarted worker metrics: %v", err)
+	}
+	restartedMetricsBody, _ := io.ReadAll(restartedMetricsResp.Body)
+	_ = restartedMetricsResp.Body.Close()
+	if !strings.Contains(string(restartedMetricsBody), "framework_rabbit_consume_total") {
+		t.Fatalf("restarted worker metrics missing Rabbit consume instruments:\n%s", restartedMetricsBody)
+	}
+	waitForIntegration(t, "correlated worker consume log", 10*time.Second, func() bool {
+		return findGeneratedLog(restartedWorker.logs(), func(record map[string]any) bool {
+			return record["msg"] == "rabbit message delivery completed" &&
+				record["role"] == "worker" &&
+				record["app"] == "progress" &&
+				record["service"] == serviceName &&
+				record["correlation_id"] == correlationID &&
+				record["outcome"] == "ok"
+		}) != nil
+	})
+	waitForIntegration(t, "correlated API outbox log", 10*time.Second, func() bool {
+		return findGeneratedLog(api.logs(), func(record map[string]any) bool {
+			return record["msg"] == "outbox delivery completed" &&
+				record["role"] == "api" &&
+				record["service"] == serviceName &&
+				record["correlation_id"] == correlationID &&
+				record["outcome"] == "ok"
+		}) != nil
+	})
+	if findGeneratedLog(api.logs(), func(record map[string]any) bool {
+		return record["msg"] == "http request completed" &&
+			record["role"] == "api" &&
+			record["correlation_id"] == correlationID &&
+			record["route"] == "/v1/users/me"
+	}) == nil {
+		t.Fatal("API logs missing HTTP delete request correlated with the event")
+	}
+
+	if err := restartedWorker.stop(); err != nil {
+		t.Fatalf("stop restarted worker: %v", err)
+	}
+	if err := api.stop(); err != nil {
+		t.Fatalf("stop API: %v", err)
 	}
 }

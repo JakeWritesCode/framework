@@ -197,6 +197,8 @@ func (h *host) configureServers(router chi.Router, httpMetrics *telemetry.HTTPMe
 
 	adminMux := http.NewServeMux()
 	adminMux.Handle("/metrics", promhttp.HandlerFor(h.registry, promhttp.HandlerOpts{}))
+	adminMux.HandleFunc("/healthz", h.health)
+	adminMux.HandleFunc("/readyz", h.ready)
 
 	h.httpServer = &http.Server{
 		Handler:           publicHandler,

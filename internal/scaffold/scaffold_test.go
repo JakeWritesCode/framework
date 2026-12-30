@@ -222,7 +222,7 @@ func TestPlanAddUsersAllocatesNextMigrationNumbersAndSkipsHostFiles(t *testing.T
 	}
 	for _, excluded := range []string{
 		"cmd/server/main.go",
-		"cmd/progress/main.go",
+		"cmd/server/worker.go",
 		"internal/config/config.go",
 		"compose.yaml",
 		".env.example",

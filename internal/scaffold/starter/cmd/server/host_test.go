@@ -1185,7 +1185,7 @@ func TestHostPublishesOutboxThroughRabbitToProgressConsumer(t *testing.T) {
 	dsn := newTestDatabase(t)
 	applyMigrations(t, dsn)
 	pool := openTestPool(t, dsn)
-	progressApp, err := progress.New(pool)
+	progressApp, err := progress.New(pool, progress.Config{})
 	if err != nil {
 		t.Fatalf("create progress app: %v", err)
 	}

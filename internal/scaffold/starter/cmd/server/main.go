@@ -1,4 +1,4 @@
-// Command server runs the starter's serve and migrate subcommands.
+// Command server runs the starter's serve, worker and migrate subcommands.
 package main
 
 import (
@@ -26,7 +26,7 @@ func main() {
 
 func run(ctx context.Context, args []string, getenv func(string) string) error {
 	if len(args) != 1 {
-		return errors.New("usage: server serve|migrate")
+		return errors.New("usage: server serve|worker|migrate")
 	}
 
 	switch args[0] {
@@ -52,7 +52,18 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 			return err
 		}
 		return h.serve(ctx)
+	case "worker":
+		cfg, err := config.LoadWorker(getenv)
+		if err != nil {
+			return err
+		}
+		logger := telemetry.NewLogger(cfg.Log)
+		w, err := newWorker(ctx, cfg, workerOptions{Logger: logger})
+		if err != nil {
+			return err
+		}
+		return w.run(ctx)
 	default:
-		return errors.New("usage: server serve|migrate")
+		return errors.New("usage: server serve|worker|migrate")
 	}
 }

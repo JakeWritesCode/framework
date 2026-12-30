@@ -17,17 +17,30 @@ import (
 	"example.com/you/framework/rabbit"
 )
 
+const defaultQueue = "progress.users.deleted"
+
+// Config configures the example subscriber.
+type Config struct {
+	// Queue overrides the durable consumer queue name.
+	Queue string
+}
+
 // App owns progress rows and consumes users.deleted.v1 events.
 type App struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
+	queue string
 }
 
 // New creates the progress example over pool.
-func New(pool *pgxpool.Pool) (*App, error) {
+func New(pool *pgxpool.Pool, cfg Config) (*App, error) {
 	if pool == nil {
 		return nil, errors.New("progress: nil pool")
 	}
-	return &App{pool: pool}, nil
+	queue := strings.TrimSpace(cfg.Queue)
+	if queue == "" {
+		queue = defaultQueue
+	}
+	return &App{pool: pool, queue: queue}, nil
 }
 
 // DeleteForUser removes one user's progress idempotently in a transaction.
@@ -62,17 +75,15 @@ func (a *App) HandleUserDeleted(ctx context.Context, envelope outbox.Envelope) e
 	return a.DeleteForUser(ctx, payload.UserID)
 }
 
-// Run consumes users.deleted.v1 events until ctx is cancelled.
-func (a *App) Run(ctx context.Context, cfg rabbit.ConsumerConfig) error {
-	if strings.TrimSpace(cfg.Queue) == "" {
-		cfg.Queue = "progress.users.deleted"
+// RegisterListeners registers the app's typed event listener with the worker.
+func (a *App) RegisterListeners(register func(rabbit.Subscription)) {
+	if register == nil {
+		return
 	}
-	if len(cfg.RoutingKeys) == 0 {
-		cfg.RoutingKeys = []string{events.UserDeletedV1Type}
-	}
-	consumer, err := rabbit.NewConsumer(ctx, cfg, a.HandleUserDeleted)
-	if err != nil {
-		return fmt.Errorf("progress: create consumer: %w", err)
-	}
-	return consumer.Run(ctx)
+	register(rabbit.Subscription{
+		App:         "progress",
+		Queue:       a.queue,
+		RoutingKeys: []string{events.UserDeletedV1Type},
+		Handler:     a.HandleUserDeleted,
+	})
 }

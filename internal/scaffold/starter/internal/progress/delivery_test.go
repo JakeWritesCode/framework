@@ -48,7 +48,7 @@ func TestDeleteWhileBrokerDownRedeliversAndOnlyRemovesThatProgress(t *testing.T)
 	ctx := context.Background()
 
 	apptest.WithPostgres(t, migrations.Files, func(db apptest.Postgres) {
-		app, err := New(db.Pool)
+		app, err := New(db.Pool, Config{})
 		if err != nil {
 			t.Fatalf("new progress app: %v", err)
 		}
@@ -64,7 +64,7 @@ func TestDeleteWhileBrokerDownRedeliversAndOnlyRemovesThatProgress(t *testing.T)
 			Mode:           outbox.ModePending,
 			RelayInterval:  time.Second,
 			PublishTimeout: 2 * time.Second,
-			BaseBackoff:    time.Millisecond,
+			BaseBackoff:    100 * time.Millisecond,
 			MaxBackoff:     time.Second,
 			MaxAttempts:    5,
 		})
@@ -235,7 +235,7 @@ func TestProgressConsumerRetriesFailedDatabaseTransaction(t *testing.T) {
 	ctx := context.Background()
 
 	apptest.WithPostgres(t, migrations.Files, func(db apptest.Postgres) {
-		app, err := New(db.Pool)
+		app, err := New(db.Pool, Config{})
 		if err != nil {
 			t.Fatalf("new progress app: %v", err)
 		}

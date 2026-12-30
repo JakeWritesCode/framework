@@ -178,6 +178,16 @@ func ParseBindings(raw string) ([]Binding, error) {
 	return normalizeBindings(bindings)
 }
 
+// Subscription is one typed event listener registration owned by a worker
+// process. The host owns the consumer connection, retry loop and shutdown.
+type Subscription struct {
+	// App identifies the owning app in logs and metrics.
+	App         string
+	Queue       string
+	RoutingKeys []string
+	Handler     Handler
+}
+
 // ConsumerConfig configures one durable consumer queue and retry policy.
 type ConsumerConfig struct {
 	Config

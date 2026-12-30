@@ -6,12 +6,13 @@ import "embed"
 // list in sync with starterManifest; tests verify that no other file is packaged.
 //
 //go:embed all:starter/.env.example
-//go:embed starter/cmd/progress/main.go
 //go:embed starter/cmd/server/host.go
 //go:embed starter/cmd/server/host_setup.go
 //go:embed starter/cmd/server/host_test.go
 //go:embed starter/cmd/server/main.go
 //go:embed starter/cmd/server/main_test.go
+//go:embed starter/cmd/server/worker.go
+//go:embed starter/cmd/server/worker_test.go
 //go:embed starter/compose.yaml
 //go:embed starter/internal/config/config.go
 //go:embed starter/internal/config/config_test.go
@@ -48,12 +49,13 @@ var starterFS embed.FS
 // and developer files are intentionally absent.
 var starterManifest = []string{
 	"starter/.env.example",
-	"starter/cmd/progress/main.go",
 	"starter/cmd/server/host.go",
 	"starter/cmd/server/host_setup.go",
 	"starter/cmd/server/host_test.go",
 	"starter/cmd/server/main.go",
 	"starter/cmd/server/main_test.go",
+	"starter/cmd/server/worker.go",
+	"starter/cmd/server/worker_test.go",
 	"starter/compose.yaml",
 	"starter/internal/config/config.go",
 	"starter/internal/config/config_test.go",

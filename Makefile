@@ -57,11 +57,15 @@ test-starter:
 	@set -eu; \
 	trap '$(TEST_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
 	go mod download; \
-	$(TEST_COMPOSE) up -d --wait postgres; \
+	$(TEST_COMPOSE) up -d --wait postgres rabbitmq; \
 	port=$$($(TEST_COMPOSE) port postgres 5432 | awk -F: '{print $$NF}'); \
+	rabbit_port=$$($(TEST_COMPOSE) port rabbitmq 5672 | awk -F: '{print $$NF}'); \
 	test -n "$$port" || { echo "postgres test port not found" >&2; exit 1; }; \
+	test -n "$$rabbit_port" || { echo "rabbitmq test port not found" >&2; exit 1; }; \
 	GOWORK=off \
 	FRAMEWORK_TEST_STARTER=1 \
 	FRAMEWORK_REQUIRE_POSTGRES=1 \
+	FRAMEWORK_REQUIRE_RABBIT=1 \
 	FRAMEWORK_TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$$port/postgres?sslmode=disable" \
+	FRAMEWORK_TEST_RABBIT_URL="amqp://framework:framework@127.0.0.1:$$rabbit_port/" \
 	go test -race -count=1 ./internal/scaffold

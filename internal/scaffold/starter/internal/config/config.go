@@ -17,7 +17,7 @@ import (
 	"example.com/you/framework/telemetry"
 )
 
-// Config is the host configuration needed to run the server commands.
+// Config is the API host configuration needed to run serve.
 type Config struct {
 	Database postgres.Config
 	HTTP     HTTPConfig
@@ -28,6 +28,17 @@ type Config struct {
 	Outbox   outbox.Config
 	Rabbit   RabbitConfig
 	Log      telemetry.LoggerConfig
+}
+
+// WorkerConfig is the configuration needed to run worker. It intentionally
+// omits browser and MCP OIDC settings so an idle worker starts without them.
+type WorkerConfig struct {
+	Database        postgres.Config
+	Admin           AdminConfig
+	Rabbit          RabbitConfig
+	ProgressQueue   string
+	ShutdownTimeout time.Duration
+	Log             telemetry.LoggerConfig
 }
 
 // RabbitConfig configures the optional RabbitMQ publisher.
@@ -44,7 +55,7 @@ type HTTPConfig struct {
 	ShutdownTimeout time.Duration
 }
 
-// AdminConfig configures the private metrics listener.
+// AdminConfig configures the private health and metrics listener.
 type AdminConfig struct {
 	Addr string
 }
@@ -92,17 +103,38 @@ func LoadDatabase(getenv func(string) string) (postgres.Config, error) {
 	}, nil
 }
 
-// Load reads full server configuration through getenv.
-func Load(getenv func(string) string) (Config, error) {
+func loadRoleDatabase(getenv func(string) string, role string, defaultMaxConns int32) (postgres.Config, error) {
 	database, err := LoadDatabase(getenv)
 	if err != nil {
-		return Config{}, err
+		return postgres.Config{}, err
 	}
+	if name := strings.TrimSpace(getenv(role + "_DATABASE_POOL_NAME")); name != "" {
+		database.Name = name
+	}
+	raw := strings.TrimSpace(getenv(role + "_DATABASE_MAX_CONNS"))
+	if raw == "" {
+		raw = strings.TrimSpace(getenv("DATABASE_MAX_CONNS"))
+	}
+	if raw == "" {
+		database.MaxConns = defaultMaxConns
+		return database, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return postgres.Config{}, fmt.Errorf("config: parse %s_DATABASE_MAX_CONNS: %w", role, err)
+	}
+	if value <= 0 {
+		return postgres.Config{}, fmt.Errorf("config: %s_DATABASE_MAX_CONNS must be positive", role)
+	}
+	database.MaxConns = int32(value)
+	return database, nil
+}
 
+func loadLogConfig(getenv func(string) string, role string) (telemetry.LoggerConfig, error) {
 	environment := valueOr(getenv, "ENVIRONMENT", "development")
 	level, err := parseLogLevel(valueOr(getenv, "LOG_LEVEL", "info"))
 	if err != nil {
-		return Config{}, err
+		return telemetry.LoggerConfig{}, err
 	}
 	format := strings.ToLower(strings.TrimSpace(getenv("LOG_FORMAT")))
 	jsonLogs := environment != "development"
@@ -113,7 +145,70 @@ func Load(getenv func(string) string) (Config, error) {
 	case "text":
 		jsonLogs = false
 	default:
-		return Config{}, fmt.Errorf("config: LOG_FORMAT must be text or json, got %q", format)
+		return telemetry.LoggerConfig{}, fmt.Errorf("config: LOG_FORMAT must be text or json, got %q", format)
+	}
+	return telemetry.LoggerConfig{
+		Level:       level,
+		JSON:        jsonLogs,
+		Service:     valueOr(getenv, "SERVICE_NAME", "app"),
+		Version:     valueOr(getenv, "APP_VERSION", "dev"),
+		Environment: environment,
+		Role:        role,
+	}, nil
+}
+
+func loadRabbitConfig(getenv func(string) string) (RabbitConfig, error) {
+	bindings, err := rabbit.ParseBindings(getenv("RABBIT_EXPECTED_BINDINGS"))
+	if err != nil {
+		return RabbitConfig{}, fmt.Errorf("config: parse RABBIT_EXPECTED_BINDINGS: %w", err)
+	}
+	return RabbitConfig{
+		URL:              strings.TrimSpace(getenv("RABBIT_URL")),
+		Exchange:         strings.TrimSpace(getenv("RABBIT_EXCHANGE")),
+		ExpectedQueues:   splitCSV(getenv("RABBIT_EXPECTED_QUEUES")),
+		ExpectedBindings: bindings,
+	}, nil
+}
+
+// LoadWorker reads only the settings needed by the worker process.
+func LoadWorker(getenv func(string) string) (WorkerConfig, error) {
+	database, err := loadRoleDatabase(getenv, "WORKER", 4)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+	logConfig, err := loadLogConfig(getenv, "worker")
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+	shutdownTimeout, err := parsePositiveDuration(getenv, "SHUTDOWN_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+	rabbitConfig, err := loadRabbitConfig(getenv)
+	if err != nil {
+		return WorkerConfig{}, err
+	}
+	return WorkerConfig{
+		Database: database,
+		Admin: AdminConfig{
+			Addr: valueOr(getenv, "WORKER_ADMIN_ADDR", "127.0.0.1:9091"),
+		},
+		Rabbit:          rabbitConfig,
+		ProgressQueue:   valueOr(getenv, "PROGRESS_QUEUE", "progress.users.deleted"),
+		ShutdownTimeout: shutdownTimeout,
+		Log:             logConfig,
+	}, nil
+}
+
+// Load reads full API server configuration through getenv.
+func Load(getenv func(string) string) (Config, error) {
+	database, err := loadRoleDatabase(getenv, "API", 10)
+	if err != nil {
+		return Config{}, err
+	}
+	logConfig, err := loadLogConfig(getenv, "api")
+	if err != nil {
+		return Config{}, err
 	}
 
 	shutdownTimeout, err := parsePositiveDuration(getenv, "SHUTDOWN_TIMEOUT", 10*time.Second)
@@ -192,9 +287,9 @@ func Load(getenv func(string) string) (Config, error) {
 		scopes = []string{"openid", "profile"}
 	}
 
-	rabbitBindings, err := rabbit.ParseBindings(getenv("RABBIT_EXPECTED_BINDINGS"))
+	rabbitConfig, err := loadRabbitConfig(getenv)
 	if err != nil {
-		return Config{}, fmt.Errorf("config: parse RABBIT_EXPECTED_BINDINGS: %w", err)
+		return Config{}, err
 	}
 	return Config{
 		Database: database,
@@ -203,7 +298,7 @@ func Load(getenv func(string) string) (Config, error) {
 			ShutdownTimeout: shutdownTimeout,
 		},
 		Admin: AdminConfig{
-			Addr: valueOr(getenv, "ADMIN_ADDR", "127.0.0.1:9090"),
+			Addr: valueOr(getenv, "API_ADMIN_ADDR", valueOr(getenv, "ADMIN_ADDR", "127.0.0.1:9090")),
 		},
 		API: APIConfig{
 			Audience:       strings.TrimSpace(getenv("API_AUDIENCE")),
@@ -228,19 +323,8 @@ func Load(getenv func(string) string) (Config, error) {
 			HTTPTimeout:            httpTimeout,
 		},
 		Outbox: outboxConfig,
-		Rabbit: RabbitConfig{
-			URL:              strings.TrimSpace(getenv("RABBIT_URL")),
-			Exchange:         strings.TrimSpace(getenv("RABBIT_EXCHANGE")),
-			ExpectedQueues:   splitCSV(getenv("RABBIT_EXPECTED_QUEUES")),
-			ExpectedBindings: rabbitBindings,
-		},
-		Log: telemetry.LoggerConfig{
-			Level:       level,
-			JSON:        jsonLogs,
-			Service:     valueOr(getenv, "SERVICE_NAME", "app"),
-			Version:     valueOr(getenv, "APP_VERSION", "dev"),
-			Environment: environment,
-		},
+		Rabbit: rabbitConfig,
+		Log:    logConfig,
 	}, nil
 }
 

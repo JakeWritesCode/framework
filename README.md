@@ -58,8 +58,16 @@ when the callback is plain HTTP on a loopback host. Use HTTPS and
 ```sh
 set -a; . ./.env; set +a
 go run ./cmd/server migrate
+# In two terminals with the same .env loaded:
 go run ./cmd/server serve
+go run ./cmd/server worker
 ```
+
+The API process (`serve`) owns HTTP, MCP, the outbox relay and session cleanup.
+The worker process (`worker`) owns RabbitMQ consumers, jobs and its own private
+health/metrics listener; it stays healthy and idle with Rabbit disabled and
+needs no browser or OIDC settings. Both share only the database and use
+separate pools and log roles.
 
 The migration command runs `migrations.Up`; `/readyz` runs `migrations.Ready`
 with requirements derived when the project was generated. Then open the
@@ -75,29 +83,29 @@ writes `users.deleted.v1` to the outbox: `OUTBOX_MODE=pending` is the example
 default, while `OUTBOX_MODE=local_only` records bounded local-only rows. The
 host schedules an outbox relay pass; pending rows wait until a publisher is
 configured, while queue depth, oldest pending age and failures are reported.
-Stop `serve` with SIGTERM or Ctrl-C so in-flight requests drain;
+Stop either process with SIGTERM or Ctrl-C so in-flight work drains;
 `docker compose down` stops Postgres without deleting its volume.
 
 ### Optional RabbitMQ delivery
 
-Start the optional broker profile and the example subscriber before enabling
-the publisher:
+Start the optional broker profile and enable the Rabbit settings in `.env`
+(`RABBIT_URL` uses the `framework/framework` credentials created by compose):
 
 ```sh
 docker compose --profile rabbit up -d --wait postgres rabbitmq
-# With .env loaded and the Rabbit settings uncommented (RABBIT_URL uses the
-# framework/framework credentials created by compose), start the subscriber:
-go run ./cmd/progress
-# In another shell with the same .env loaded, start the server:
+# With .env loaded and the Rabbit settings uncommented:
+go run ./cmd/server worker
+# In another shell with the same .env loaded:
 go run ./cmd/server serve
 ```
 
-The progress subscriber exposes private metrics at
-`http://127.0.0.1:9091/metrics` by default (`PROGRESS_ADMIN_ADDR` overrides it).
-The Rabbit example settings use `amqp://framework:framework@127.0.0.1:5672/`
-and `RABBIT_EXPECTED_BINDINGS=progress.users.deleted:users.deleted.v1` so the
+The worker registers the single `progress.users.deleted` subscription and
+exposes private health, readiness and metrics at
+`http://127.0.0.1:9091` by default (`WORKER_ADMIN_ADDR` overrides it). The
+Rabbit example settings use `amqp://framework:framework@127.0.0.1:5672/` and
+`RABBIT_EXPECTED_BINDINGS=progress.users.deleted:users.deleted.v1` so the
 publisher verifies and establishes the required queue binding. Without
-`RABBIT_URL`, the default starter stays broker-free.
+`RABBIT_URL`, the default starter stays broker-free and the worker stays idle.
 
 ## Run the checked-in starter
 
@@ -126,3 +134,4 @@ end-to-end progress delivery.
 - [Add a field to a generated app](docs/guides/adding-a-field.md)
 - [Deploy Logto on Coolify](docs/auth/logto.md)
 - [Architecture decisions](docs/decisions/README.md)
+- [Split API and worker processes](docs/decisions/0004-api-worker-split.md)
