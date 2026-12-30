@@ -3,7 +3,7 @@ export GOTOOLCHAIN := go1.26.12
 TEST_COMPOSE := docker compose -f compose.test.yaml -p framework-test
 GENERATED_API := internal/scaffold/starter/internal/users/internal/ingress/api/api.gen.go
 
-.PHONY: check check-generated generate test-postgres test-rabbit
+.PHONY: check check-generated generate test-postgres test-rabbit test-starter
 
 check:
 	go build ./...
@@ -52,3 +52,16 @@ test-rabbit:
 	FRAMEWORK_TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$$port/postgres?sslmode=disable" \
 	FRAMEWORK_TEST_RABBIT_URL="amqp://framework:framework@127.0.0.1:$$rabbit_port/" \
 	go test -race -count=1 ./...
+
+test-starter:
+	@set -eu; \
+	trap '$(TEST_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
+	go mod download; \
+	$(TEST_COMPOSE) up -d --wait postgres; \
+	port=$$($(TEST_COMPOSE) port postgres 5432 | awk -F: '{print $$NF}'); \
+	test -n "$$port" || { echo "postgres test port not found" >&2; exit 1; }; \
+	GOWORK=off \
+	FRAMEWORK_TEST_STARTER=1 \
+	FRAMEWORK_REQUIRE_POSTGRES=1 \
+	FRAMEWORK_TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$$port/postgres?sslmode=disable" \
+	go test -race -count=1 ./internal/scaffold

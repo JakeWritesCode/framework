@@ -16,9 +16,6 @@ services:
       timeout: 3s
       retries: 30
 
-volumes:
-  postgres_data:
-
   rabbitmq:
     image: rabbitmq:4.1-management-alpine
     profiles: ["rabbit"]
@@ -33,3 +30,6 @@ volumes:
       interval: 5s
       timeout: 5s
       retries: 30
+
+volumes:
+  postgres_data:

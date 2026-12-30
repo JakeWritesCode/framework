@@ -4,7 +4,24 @@ A Go starter for building apps that share a Postgres database. The bundled
 `users` app includes migrations, OIDC browser sign-in, signed API and MCP
 access-token verification, profile read/update/delete endpoints, a
 transactional outbox, optional RabbitMQ delivery through an opt-in `progress`
-subscriber and host telemetry. The scaffolding CLI is future work.
+subscriber and host telemetry. Generate it with `go tool framework init
+--with users`; `add` and `startapp` scaffolding commands are future work.
+
+## Generate a project
+
+Install the pinned tool in a new Go module, then generate the editable starter:
+
+```sh
+go mod init example.com/garden
+go get -tool example.com/you/framework/cmd/framework@v0.1.0
+go tool framework init --with users
+```
+
+`init` checks for conflicts before writing, rewrites project imports while
+keeping `example.com/you/framework` imports, pins the OpenAPI generator and
+runs `go mod tidy`. `make test-starter` builds an unpublished candidate into a
+temporary local module proxy and verifies generation, migration, HTTP/MCP
+tests and OpenAPI regeneration outside this repository.
 
 ## Run the starter
 
