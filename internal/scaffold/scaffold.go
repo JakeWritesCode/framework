@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/format"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -26,6 +27,14 @@ const (
 	OapiCodegenPackage = "github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen"
 	// OapiCodegenVersion matches the framework's pinned OpenAPI generator.
 	OapiCodegenVersion = "v2.8.0"
+	// GolangciLintPackage is the pinned linter/formatter tool added to generated modules.
+	GolangciLintPackage = "github.com/golangci/golangci-lint/v2/cmd/golangci-lint"
+	// GolangciLintVersion matches the framework's pinned linter.
+	GolangciLintVersion = "v2.13.1"
+	// ActionlintPackage is the pinned workflow linter added to generated modules.
+	ActionlintPackage = "github.com/rhysd/actionlint/cmd/actionlint"
+	// ActionlintVersion matches the framework's pinned workflow linter.
+	ActionlintVersion = "v1.7.7"
 )
 
 // Migration describes one starter migration allocated into a project.
@@ -234,6 +243,18 @@ func installFiles(ctx context.Context, root string, info goModInfo, files map[st
 	if !hasTool(info, OapiCodegenPackage) {
 		editArgs = append(editArgs, "-tool="+OapiCodegenPackage)
 	}
+	if !hasRequire(info, GolangciLintPackageModule()) {
+		editArgs = append(editArgs, "-require="+GolangciLintPackageModule()+"@"+GolangciLintVersion)
+	}
+	if !hasTool(info, GolangciLintPackage) {
+		editArgs = append(editArgs, "-tool="+GolangciLintPackage)
+	}
+	if !hasRequire(info, ActionlintPackageModule()) {
+		editArgs = append(editArgs, "-require="+ActionlintPackageModule()+"@"+ActionlintVersion)
+	}
+	if !hasTool(info, ActionlintPackage) {
+		editArgs = append(editArgs, "-tool="+ActionlintPackage)
+	}
 	if len(editArgs) > 2 {
 		if err := runGo(ctx, root, editArgs...); err != nil {
 			return err
@@ -356,6 +377,16 @@ func OapiCodegenPackageModule() string {
 	return "github.com/oapi-codegen/oapi-codegen/v2"
 }
 
+// GolangciLintPackageModule returns the module path for the linter tool.
+func GolangciLintPackageModule() string {
+	return "github.com/golangci/golangci-lint/v2"
+}
+
+// ActionlintPackageModule returns the module path for the workflow lint tool.
+func ActionlintPackageModule() string {
+	return "github.com/rhysd/actionlint"
+}
+
 func readGoMod(ctx context.Context, dir string) (goModInfo, error) {
 	var info goModInfo
 	if _, err := os.Stat(filepath.Join(dir, "go.mod")); err != nil {
@@ -451,6 +482,13 @@ func renderStarter(modulePath string) (map[string][]byte, error) {
 			return nil, fmt.Errorf("framework init: read starter %s: %w", source, err)
 		}
 		data = bytes.ReplaceAll(data, oldPrefix, newPrefix)
+		if strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, ".gen.go") {
+			formatted, formatErr := format.Source(data)
+			if formatErr != nil {
+				return nil, fmt.Errorf("framework init: format %s: %w", rel, formatErr)
+			}
+			data = formatted
+		}
 		files[rel] = data
 	}
 	return files, nil

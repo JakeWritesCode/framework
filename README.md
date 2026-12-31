@@ -148,7 +148,9 @@ local test issuer in `make test-postgres`. `make test-rabbit` adds a
 disposable RabbitMQ service for confirms, returns, retries, dead-lettering and
 end-to-end progress delivery. `make test-compose` builds a generated project
 with vendored dependencies and exercises its Compose stack end to end against
-a disposable local issuer and database.
+a disposable local issuer and database. `make test-ops` validates the generated
+`ops/` dashboards, provisioning, Alloy and Prometheus configuration against
+disposable monitoring telemetry.
 
 ## Documentation
 

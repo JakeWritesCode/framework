@@ -6,6 +6,11 @@ import "embed"
 // list in sync with starterManifest; tests verify that no other file is packaged.
 //
 //go:embed all:starter/.env.example
+//go:embed starter/.golangci.yml
+//go:embed starter/.github/workflows/ci.yml
+//go:embed starter/Makefile
+//go:embed starter/compose.test.yaml
+//go:embed starter/cmd/server/compose_smoke_test.go
 //go:embed starter/.dockerignore
 //go:embed starter/Dockerfile
 //go:embed starter/cmd/server/host.go
@@ -53,12 +58,31 @@ import "embed"
 //go:embed starter/internal/users/internal/store/store.go
 //go:embed starter/internal/users/openapi.yaml
 //go:embed starter/internal/users/users_test.go
+//go:embed starter/ops/README.md
+//go:embed starter/ops/alloy/config.alloy
+//go:embed starter/ops/prometheus/scrape.yml
+//go:embed starter/ops/grafana/provisioning/dashboards/dashboards.yaml
+//go:embed starter/ops/grafana/provisioning/datasources/datasources.yaml
+//go:embed starter/ops/grafana/dashboards/api.json
+//go:embed starter/ops/grafana/dashboards/background.json
 var starterFS embed.FS
 
 // starterManifest is the explicit source list for generated projects. Release
 // and developer files are intentionally absent.
 var starterManifest = []string{
 	"starter/.env.example",
+	"starter/.golangci.yml",
+	"starter/.github/workflows/ci.yml",
+	"starter/Makefile",
+	"starter/compose.test.yaml",
+	"starter/cmd/server/compose_smoke_test.go",
+	"starter/ops/README.md",
+	"starter/ops/alloy/config.alloy",
+	"starter/ops/prometheus/scrape.yml",
+	"starter/ops/grafana/provisioning/dashboards/dashboards.yaml",
+	"starter/ops/grafana/provisioning/datasources/datasources.yaml",
+	"starter/ops/grafana/dashboards/api.json",
+	"starter/ops/grafana/dashboards/background.json",
 	"starter/.dockerignore",
 	"starter/Dockerfile",
 	"starter/cmd/server/host.go",

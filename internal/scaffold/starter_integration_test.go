@@ -185,10 +185,8 @@ func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
 	t.Helper()
 	forbidden := []string{
 		".env",
-		"compose.test.yaml",
 		"fixes.md",
 		"plan.md",
-		".golangci.yml",
 		".idea",
 		"go.work",
 	}
@@ -208,8 +206,10 @@ func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
 	if !strings.Contains(mod, "\n\t"+FrameworkModule+"/cmd/framework\n") {
 		t.Errorf("generated go.mod does not pin the framework tool:\n%s", mod)
 	}
-	if !strings.Contains(mod, "\n\t"+OapiCodegenPackage+"\n") {
-		t.Errorf("generated go.mod does not pin oapi-codegen:\n%s", mod)
+	for _, tool := range []string{OapiCodegenPackage, GolangciLintPackage, ActionlintPackage} {
+		if !strings.Contains(mod, "\n\t"+tool+"\n") {
+			t.Errorf("generated go.mod does not pin %s:\n%s", tool, mod)
+		}
 	}
 	if err := filepath.WalkDir(projectDir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -249,10 +249,21 @@ func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
 		"internal/db/migrations/00006_river.sql",
 		"internal/db/migrations/00007_user_exports.sql",
 		"compose.yaml",
+		"compose.test.yaml",
+		"Makefile",
+		".golangci.yml",
+		".github/workflows/ci.yml",
 		"Dockerfile",
 		".dockerignore",
 		"deploy/logto/compose.yaml",
 		"deploy/logto/README.md",
+		"ops/alloy/config.alloy",
+		"ops/prometheus/scrape.yml",
+		"ops/grafana/dashboards/api.json",
+		"ops/grafana/dashboards/background.json",
+		"ops/grafana/provisioning/dashboards/dashboards.yaml",
+		"ops/grafana/provisioning/datasources/datasources.yaml",
+		"ops/README.md",
 		".env.example",
 		".gitignore",
 	} {
@@ -456,10 +467,12 @@ func TestAddUsersToExistingModulePreservesDataAndConflicts(t *testing.T) {
 	hostSentinel := "package main\n\n// hand-written host marker\nfunc main() {}\n"
 	configSentinel := "package config\n\n// hand-written config marker\n"
 	composeSentinel := "# existing deployment marker\nservices: {}\n"
+	workflowSentinel := "name: Existing CI\non: workflow_dispatch\npermissions:\n  contents: read\njobs:\n  existing:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo existing\n"
 	for relative, content := range map[string]string{
 		"cmd/server/main.go":        hostSentinel,
 		"internal/config/config.go": configSentinel,
 		"compose.yaml":              composeSentinel,
+		".github/workflows/ci.yml":  workflowSentinel,
 	} {
 		target := filepath.Join(projectDir, filepath.FromSlash(relative))
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -557,6 +570,7 @@ func TestAddUsersToExistingModulePreservesDataAndConflicts(t *testing.T) {
 		"cmd/server/main.go":                        hostSentinel,
 		"internal/config/config.go":                 configSentinel,
 		"compose.yaml":                              composeSentinel,
+		".github/workflows/ci.yml":                  workflowSentinel,
 	} {
 		data, err := os.ReadFile(filepath.Join(projectDir, filepath.FromSlash(relative)))
 		if err != nil {
@@ -675,6 +689,14 @@ func main() {
 	if existingBody != "keep existing data" {
 		t.Fatalf("existing data at end = %q, want preserved row", existingBody)
 	}
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "startapp", "invoices")
+	workflowAfterStartApp, err := os.ReadFile(filepath.Join(projectDir, ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatalf("read custom workflow after startapp: %v", err)
+	}
+	if string(workflowAfterStartApp) != workflowSentinel {
+		t.Fatalf("add users/startapp modified custom workflow:\n%s", workflowAfterStartApp)
+	}
 }
 
 func localProxyChain(proxyDir string) (string, error) {
@@ -787,6 +809,8 @@ func runStartAppScenario(
 		"cmd/server/main.go",
 		"internal/config/config.go",
 		"compose.yaml",
+		".github/workflows/ci.yml",
+		"Makefile",
 		"internal/db/migrations/migrations.go",
 	} {
 		data, err := os.ReadFile(filepath.Join(projectDir, filepath.FromSlash(relative)))
@@ -1084,8 +1108,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"example.com/you/framework/apptest"
 	"example.com/garden/internal/db/migrations"
+	"example.com/you/framework/apptest"
 )
 
 type fixture struct {
@@ -1204,6 +1228,51 @@ func TestInvoiceHTTPAndMCPReturnSameRow(t *testing.T) {
 	invoiceTestOutput := runTestCommandOutput(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "-run", "TestInvoiceHTTPAndMCPReturnSameRow", "./internal/invoices")
 	if !strings.Contains(invoiceTestOutput, "ok") {
 		t.Fatalf("invoice HTTP/MCP test did not pass:\n%s", invoiceTestOutput)
+	}
+
+	// The generated project carries its own workflow, Makefile and disposable
+	// test definitions. Run them from the generated module without a checkout.
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "check-ci")
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "check")
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "test-postgres")
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "test-rabbit")
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "test-compose")
+
+	// A changed app contract must fail CI until bindings are regenerated.
+	invoicesSpecPath := filepath.Join(projectDir, "internal", "invoices", "openapi.yaml")
+	invoicesSpec, err := os.ReadFile(invoicesSpecPath)
+	if err != nil {
+		t.Fatalf("read invoices OpenAPI contract: %v", err)
+	}
+	driftedSpec := bytes.Replace(invoicesSpec, []byte("title: App API"), []byte("title: App API Drift"), 1)
+	if bytes.Equal(driftedSpec, invoicesSpec) {
+		t.Fatal("invoices OpenAPI contract did not contain expected title")
+	}
+	if err := os.WriteFile(invoicesSpecPath, driftedSpec, 0o644); err != nil {
+		t.Fatalf("write drifted invoices contract: %v", err)
+	}
+	driftOutput, err := runTestCommandOutputErr(t, ctx, projectDir, baseEnv, "make", "check-generated")
+	if err == nil {
+		t.Fatalf("check-generated passed with stale invoices bindings:\n%s", driftOutput)
+	}
+	if err := os.WriteFile(invoicesSpecPath, invoicesSpec, 0o644); err != nil {
+		t.Fatalf("restore invoices contract: %v", err)
+	}
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "check-generated")
+
+	// A custom workflow survives a later startapp byte for byte.
+	customWorkflow := []byte("# custom project workflow\nname: Custom\non: workflow_dispatch\npermissions:\n  contents: read\njobs:\n  noop:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo custom\n")
+	workflowPath := filepath.Join(projectDir, ".github", "workflows", "ci.yml")
+	if err := os.WriteFile(workflowPath, customWorkflow, 0o644); err != nil {
+		t.Fatalf("write custom workflow: %v", err)
+	}
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "startapp", "receipts")
+	afterCustomWorkflow, err := os.ReadFile(workflowPath)
+	if err != nil {
+		t.Fatalf("read custom workflow after startapp: %v", err)
+	}
+	if !bytes.Equal(afterCustomWorkflow, customWorkflow) {
+		t.Fatalf("startapp modified custom workflow:\n%s", afterCustomWorkflow)
 	}
 
 	beforeConflicts := snapshotProjectFiles(t, projectDir)

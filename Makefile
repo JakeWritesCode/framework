@@ -3,7 +3,7 @@ export GOTOOLCHAIN := go1.26.12
 TEST_COMPOSE := docker compose -f compose.test.yaml -p framework-test
 GENERATED_API := internal/scaffold/starter/internal/users/internal/ingress/api/api.gen.go
 
-.PHONY: check check-generated generate test-postgres test-rabbit test-starter test-compose
+.PHONY: check check-ci check-generated generate test-postgres test-rabbit test-starter test-compose test-ops
 
 check:
 	go build ./...
@@ -11,6 +11,9 @@ check:
 	go tool golangci-lint fmt --diff ./...
 	$(MAKE) check-generated
 	go test -race ./...
+
+check-ci:
+	go tool actionlint -no-color .github/workflows/ci.yml internal/scaffold/starter/.github/workflows/ci.yml
 
 generate:
 	go generate ./...
@@ -73,3 +76,7 @@ test-starter:
 test-compose:
 	@set -eu; \
 	GOWORK=off FRAMEWORK_TEST_COMPOSE=1 go test -race -count=1 ./internal/scaffold -run TestGeneratedComposeStack
+
+test-ops:
+	@set -eu; \
+	GOWORK=off FRAMEWORK_TEST_OPS=1 go test -race -count=1 ./internal/scaffold -run TestGeneratedOpsDashboards

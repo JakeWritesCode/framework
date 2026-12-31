@@ -1,0 +1,21 @@
+# Optional: set these environment variables to point at existing Prometheus
+# and Loki data sources with your chosen UIDs. The dashboards also expose
+# datasource variables so they can use already-provisioned data sources
+# without editing JSON.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: ${PROMETHEUS_DATASOURCE_UID}
+    access: proxy
+    url: ${PROMETHEUS_URL}
+    isDefault: true
+    editable: true
+
+  - name: Loki
+    type: loki
+    uid: ${LOKI_DATASOURCE_UID}
+    access: proxy
+    url: ${LOKI_URL}
+    editable: true

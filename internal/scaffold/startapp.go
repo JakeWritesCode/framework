@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/format"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -167,6 +168,13 @@ func renderAppTemplate(modulePath, name string) (map[string][]byte, []byte, erro
 		target := replacer.Replace(entry.Target)
 		if _, duplicate := files[target]; duplicate {
 			return nil, nil, fmt.Errorf("framework startapp: duplicate template target %s", target)
+		}
+		if strings.HasSuffix(target, ".go") && !strings.HasSuffix(target, ".gen.go") {
+			formatted, formatErr := format.Source(rendered)
+			if formatErr != nil {
+				return nil, nil, fmt.Errorf("framework startapp: format %s: %w", target, formatErr)
+			}
+			rendered = formatted
 		}
 		files[target] = rendered
 	}

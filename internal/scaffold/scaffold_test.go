@@ -44,7 +44,6 @@ func TestStarterManifestPackagesOnlyExplicitFiles(t *testing.T) {
 	}
 	for _, forbidden := range []string{
 		"starter/.env",
-		"starter/compose.test.yaml",
 		"starter/.idea",
 		"starter/fixes.md",
 		"starter/plan.md",
@@ -55,7 +54,11 @@ func TestStarterManifestPackagesOnlyExplicitFiles(t *testing.T) {
 	}
 	for _, required := range []string{
 		"starter/.env.example",
+		"starter/.golangci.yml",
+		"starter/.github/workflows/ci.yml",
+		"starter/Makefile",
 		"starter/compose.yaml",
+		"starter/compose.test.yaml",
 		"starter/internal/users/internal/ingress/api/api.gen.go",
 		"starter/internal/users/events/testdata/users_deleted_v1.json",
 	} {
@@ -148,6 +151,43 @@ func TestInitConflictLeavesEveryFileUnchanged(t *testing.T) {
 	}
 }
 
+func TestInitConflictingWorkflowLeavesProjectUnchanged(t *testing.T) {
+	root := t.TempDir()
+	originalMod := "module example.com/garden\n\ngo 1.26.12\n"
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(originalMod), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	workflowPath := filepath.Join(root, ".github", "workflows", "ci.yml")
+	if err := os.MkdirAll(filepath.Dir(workflowPath), 0o755); err != nil {
+		t.Fatalf("create workflow directory: %v", err)
+	}
+	customWorkflow := []byte("name: Existing CI\non: workflow_dispatch\n")
+	if err := os.WriteFile(workflowPath, customWorkflow, 0o644); err != nil {
+		t.Fatalf("write workflow: %v", err)
+	}
+	err := Init(context.Background(), root)
+	if err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
+		t.Fatalf("Init conflict error = %v", err)
+	}
+	gotWorkflow, err := os.ReadFile(workflowPath)
+	if err != nil {
+		t.Fatalf("read workflow: %v", err)
+	}
+	if !bytes.Equal(gotWorkflow, customWorkflow) {
+		t.Fatalf("workflow changed on conflict:\n%s", gotWorkflow)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Makefile")); !os.IsNotExist(err) {
+		t.Fatalf("Makefile was written despite workflow conflict: %v", err)
+	}
+	gotMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	if string(gotMod) != originalMod {
+		t.Fatalf("go.mod changed on conflict:\n%s", gotMod)
+	}
+}
+
 func TestInitRequiresModule(t *testing.T) {
 	root := t.TempDir()
 	err := Init(context.Background(), root)
@@ -227,6 +267,9 @@ func TestPlanAddUsersAllocatesNextMigrationNumbersAndSkipsHostFiles(t *testing.T
 		"cmd/server/worker.go",
 		"internal/config/config.go",
 		"compose.yaml",
+		"Makefile",
+		".golangci.yml",
+		".github/workflows/ci.yml",
 		".env.example",
 	} {
 		if _, ok := files[excluded]; ok {

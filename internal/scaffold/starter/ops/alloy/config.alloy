@@ -1,0 +1,57 @@
+// Collect API and worker container logs from Docker and send them to Loki.
+// Only service, environment, role and app become indexed labels. IDs stay in
+// the JSON log body. Keep service/environment in sync with the deployment.
+
+discovery.docker "app" {
+	host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "app" {
+	targets = discovery.docker.app.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		regex         = "api|worker"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		target_label  = "role"
+	}
+
+	rule {
+		target_label = "service"
+		replacement  = "garden"
+	}
+
+	rule {
+		target_label = "environment"
+		replacement  = "development"
+	}
+}
+
+loki.source.docker "app" {
+	host          = "unix:///var/run/docker.sock"
+	targets       = discovery.docker.app.targets
+	relabel_rules = discovery.relabel.app.rules
+	forward_to    = [loki.process.app.receiver]
+}
+
+loki.process "app" {
+	forward_to = [loki.write.loki.receiver]
+
+	stage.json {
+		expressions = {app = ""}
+	}
+
+	stage.labels {
+		values = {app = ""}
+	}
+}
+
+loki.write "loki" {
+	endpoint {
+		url = "http://loki:3100/loki/api/v1/push"
+	}
+}
