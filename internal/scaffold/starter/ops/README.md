@@ -36,3 +36,14 @@ roles or filter to the worker role alone.
 
 Broker-free deployments keep all non-Rabbit panels populated; the optional
 RabbitMQ panels simply show no data.
+
+
+## Coolify Docker Compose deployments
+
+Coolify escapes `$` inside Compose service labels by default, which leaves
+`framework.service` and `framework.environment` as literal
+`${SERVICE_NAME:-garden}` and `${ENVIRONMENT:-development}` placeholders.
+Disable "Escape special characters in labels" for the application in Coolify
+(`is_container_label_escape_enabled: false` through the API) so Docker Compose
+interpolates those labels from the environment. Otherwise Alloy ships logs and
+remote-written metrics with the wrong `service` and `environment` labels.
