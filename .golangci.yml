@@ -13,6 +13,6 @@ formatters:
     - gofumpt
   settings:
     gofumpt:
-      module-path: example.com/you/framework
+      module-path: github.com/JakeWritesCode/framework
   exclusions:
     generated: lax

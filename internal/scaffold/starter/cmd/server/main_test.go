@@ -21,9 +21,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/you/framework/identity/authtest"
-	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
-	"example.com/you/framework/postgres"
+	"github.com/JakeWritesCode/framework/identity/authtest"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/db/migrations"
+	"github.com/JakeWritesCode/framework/postgres"
 )
 
 func TestConcurrentMigratorsApplySchemaOnce(t *testing.T) {

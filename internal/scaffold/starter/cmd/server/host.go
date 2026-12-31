@@ -15,14 +15,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/internal/scaffold/starter/internal/config"
-	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
-	"example.com/you/framework/jobs"
-	"example.com/you/framework/outbox"
-	"example.com/you/framework/postgres"
-	"example.com/you/framework/rabbit"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/config"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/db/migrations"
+	"github.com/JakeWritesCode/framework/jobs"
+	"github.com/JakeWritesCode/framework/outbox"
+	"github.com/JakeWritesCode/framework/postgres"
+	"github.com/JakeWritesCode/framework/rabbit"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 type hostOptions struct {

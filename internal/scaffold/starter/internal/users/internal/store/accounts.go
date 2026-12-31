@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"example.com/you/framework/identity"
+	"github.com/JakeWritesCode/framework/identity"
 )
 
 var errAccountMissing = errors.New("account binding not found")

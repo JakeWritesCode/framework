@@ -8,8 +8,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/domain"
 )
 
 const profileOutputSchema = `{

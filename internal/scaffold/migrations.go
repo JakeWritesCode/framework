@@ -144,7 +144,7 @@ func renderMigrationHelper(modulePath string, requiredVersion int64, tables []st
 	builder.WriteString("\t\"errors\"\n")
 	builder.WriteString("\t\"fmt\"\n\n")
 	builder.WriteString("\t\"github.com/jackc/pgx/v5/pgxpool\"\n\n")
-	builder.WriteString("\t\"example.com/you/framework/postgres\"\n")
+	builder.WriteString("\t\"github.com/JakeWritesCode/framework/postgres\"\n")
 	builder.WriteString(")\n\n")
 	builder.WriteString("// Files contains every migration in ascending version order.\n")
 	builder.WriteString("//\n//go:embed *.sql\n")

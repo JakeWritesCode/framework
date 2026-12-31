@@ -7,7 +7,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
 
-	"example.com/you/framework/identity"
+	"github.com/JakeWritesCode/framework/identity"
 )
 
 func TestAuthorizeCredentialBindsSchemeKindAndScopes(t *testing.T) {

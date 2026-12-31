@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"example.com/you/framework/outbox"
+	"github.com/JakeWritesCode/framework/outbox"
 )
 
 //go:embed testdata/users_deleted_v1.json

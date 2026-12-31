@@ -24,10 +24,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/identity/authtest"
-	"example.com/you/framework/postgres"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/identity/authtest"
+	"github.com/JakeWritesCode/framework/postgres"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 func TestGeneratedProjectFromLocalProxy(t *testing.T) {
@@ -397,9 +397,22 @@ func assertMigratedSchema(t *testing.T, ctx context.Context, dsn string) {
 	}
 }
 
+func escapeModulePath(modulePath string) string {
+	var b strings.Builder
+	for _, r := range modulePath {
+		if r >= 'A' && r <= 'Z' {
+			b.WriteByte('!')
+			b.WriteRune(r + ('a' - 'A'))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func writeCandidateProxy(t *testing.T, repoRoot, proxyDir, version string) {
 	t.Helper()
-	moduleDir := filepath.Join(proxyDir, filepath.FromSlash(FrameworkModule), "@v")
+	moduleDir := filepath.Join(proxyDir, filepath.FromSlash(escapeModulePath(FrameworkModule)), "@v")
 	if err := os.MkdirAll(moduleDir, 0o755); err != nil {
 		t.Fatalf("create proxy module directory: %v", err)
 	}
@@ -648,7 +661,7 @@ func TestAddUsersToExistingModulePreservesDataAndConflicts(t *testing.T) {
 	for _, want := range []string{
 		`"example.com/existing/internal/users"`,
 		`"example.com/existing/internal/db/migrations"`,
-		`"example.com/you/framework/identity"`,
+		`"github.com/JakeWritesCode/framework/identity"`,
 		"users.New(pool, users.Config{",
 		"services.Browser.SetAccounts(usersApp.Accounts())",
 		"services.Access.SetAccounts(usersApp.Accounts())",
@@ -716,7 +729,7 @@ import (
 	"os"
 
 	"example.com/existing/internal/db/migrations"
-	"example.com/you/framework/postgres"
+	"github.com/JakeWritesCode/framework/postgres"
 )
 
 func main() {
@@ -1233,7 +1246,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"example.com/garden/internal/db/migrations"
-	"example.com/you/framework/apptest"
+	"github.com/JakeWritesCode/framework/apptest"
 )
 
 type fixture struct {
@@ -1657,7 +1670,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/you/framework/postgres"
+	"github.com/JakeWritesCode/framework/postgres"
 )
 
 //go:embed *.sql
@@ -1728,7 +1741,7 @@ import (
 	"os"
 
 	"` + modulePath + `/internal/db/migrations"
-	"example.com/you/framework/postgres"
+	"github.com/JakeWritesCode/framework/postgres"
 )
 
 func main() {

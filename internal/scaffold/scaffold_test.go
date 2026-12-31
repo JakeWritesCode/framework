@@ -87,7 +87,7 @@ func TestRenderStarterRewritesProjectImportsOnly(t *testing.T) {
 	if !strings.Contains(app, `"example.com/orchard/internal/users/internal/domain"`) {
 		t.Errorf("app.go missing rewritten project import:\n%s", app)
 	}
-	if !strings.Contains(app, `"example.com/you/framework/identity"`) {
+	if !strings.Contains(app, `"github.com/JakeWritesCode/framework/identity"`) {
 		t.Errorf("app.go missing retained framework import:\n%s", app)
 	}
 	host := string(files["cmd/server/host.go"])
@@ -95,10 +95,10 @@ func TestRenderStarterRewritesProjectImportsOnly(t *testing.T) {
 		t.Errorf("host.go missing rewritten config import:\n%s", host)
 	}
 	for _, frameworkImport := range []string{
-		`"example.com/you/framework/identity"`,
-		`"example.com/you/framework/outbox"`,
-		`"example.com/you/framework/postgres"`,
-		`"example.com/you/framework/telemetry"`,
+		`"github.com/JakeWritesCode/framework/identity"`,
+		`"github.com/JakeWritesCode/framework/outbox"`,
+		`"github.com/JakeWritesCode/framework/postgres"`,
+		`"github.com/JakeWritesCode/framework/telemetry"`,
 	} {
 		if !strings.Contains(host, frameworkImport) {
 			t.Errorf("host.go missing retained framework import %s", frameworkImport)
@@ -262,7 +262,7 @@ func TestPlanAddUsersAllocatesNextMigrationNumbersAndSkipsHostFiles(t *testing.T
 	if !strings.Contains(app, `"example.com/existing/internal/users/internal/domain"`) {
 		t.Errorf("add users app imports were not rewritten:\n%s", app)
 	}
-	if !strings.Contains(app, `"example.com/you/framework/identity"`) {
+	if !strings.Contains(app, `"github.com/JakeWritesCode/framework/identity"`) {
 		t.Errorf("add users app lost framework import:\n%s", app)
 	}
 	for _, excluded := range []string{
@@ -607,7 +607,7 @@ func Ready(ctx context.Context, pool *pgxpool.Pool) error { return nil }
 
 func TestInitRollbackRestoresExistingDirectoriesAndFiles(t *testing.T) {
 	root := t.TempDir()
-	mod := "module example.com/rollback\n\ngo 1.26.12\n\nrequire example.com/you/framework v9.9.9\n"
+	mod := "module example.com/rollback\n\ngo 1.26.12\n\nrequire github.com/JakeWritesCode/framework v9.9.9\n"
 	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(mod), 0o644); err != nil {
 		t.Fatalf("write go.mod: %v", err)
 	}
@@ -675,7 +675,7 @@ func TestCandidateProxyPackagesTrackedManifestOnly(t *testing.T) {
 			t.Fatalf("write %s: %v", relative, err)
 		}
 	}
-	write("go.mod", []byte("module example.com/you/framework\n\ngo 1.26.12\n"))
+	write("go.mod", []byte("module github.com/JakeWritesCode/framework\n\ngo 1.26.12\n"))
 	write("go.sum", []byte(""))
 	write("internal/scaffold/starter/.env.example", []byte("SAFE=1\n"))
 	write("internal/scaffold/starter/.env", []byte("LOCAL_SECRET=not-packaged\n"))
@@ -696,7 +696,7 @@ func TestCandidateProxyPackagesTrackedManifestOnly(t *testing.T) {
 	proxyDir := t.TempDir()
 	version := "v0.1.0-test.archive"
 	writeCandidateProxy(t, repo, proxyDir, version)
-	zipData, err := os.ReadFile(filepath.Join(proxyDir, filepath.FromSlash(FrameworkModule), "@v", version+".zip"))
+	zipData, err := os.ReadFile(filepath.Join(proxyDir, filepath.FromSlash(escapeModulePath(FrameworkModule)), "@v", version+".zip"))
 	if err != nil {
 		t.Fatalf("read candidate zip: %v", err)
 	}

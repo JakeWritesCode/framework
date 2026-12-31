@@ -12,10 +12,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/you/framework/internal/scaffold/starter/internal/users/events"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
-	"example.com/you/framework/outbox"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/events"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/domain"
+	"github.com/JakeWritesCode/framework/outbox"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 // Store reads and writes users data in PostgreSQL.

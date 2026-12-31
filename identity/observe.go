@@ -4,7 +4,7 @@ import (
 	"context"
 	"log/slog"
 
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 func logIdentityFailure(logger *slog.Logger, ctx context.Context, requestID, errorClass string) {

@@ -8,7 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/you/framework/postgres"
+	"github.com/JakeWritesCode/framework/postgres"
 )
 
 // Files contains every migration in ascending version order.

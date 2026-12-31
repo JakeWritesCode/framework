@@ -9,7 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"example.com/you/framework/identity"
+	"github.com/JakeWritesCode/framework/identity"
 )
 
 // Stable domain errors mapped to HTTP problems at the boundary.

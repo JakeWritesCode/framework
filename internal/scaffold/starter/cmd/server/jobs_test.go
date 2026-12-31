@@ -12,12 +12,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
-	"example.com/you/framework/apptest"
-	"example.com/you/framework/internal/scaffold/starter/internal/config"
-	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
-	"example.com/you/framework/internal/scaffold/starter/internal/users"
-	"example.com/you/framework/jobs"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/apptest"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/config"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/db/migrations"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users"
+	"github.com/JakeWritesCode/framework/jobs"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 const g16Queue = "g16"

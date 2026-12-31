@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 // PublishFunc is the adapter boundary for delivering one outbox envelope.

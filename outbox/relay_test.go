@@ -18,8 +18,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
-	"example.com/you/framework/apptest"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/apptest"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 func withOutbox(t *testing.T, fn func(*pgxpool.Pool)) {

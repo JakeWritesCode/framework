@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 const (

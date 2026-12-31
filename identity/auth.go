@@ -21,7 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/oauth2"
 
-	"example.com/you/framework/problem"
+	"github.com/JakeWritesCode/framework/problem"
 )
 
 // Browser auth route and cookie names.

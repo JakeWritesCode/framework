@@ -8,9 +8,9 @@ import (
 
 	"github.com/riverqueue/river"
 
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
-	userjobs "example.com/you/framework/internal/scaffold/starter/internal/users/internal/jobs"
-	"example.com/you/framework/jobs"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/domain"
+	userjobs "github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/jobs"
+	"github.com/JakeWritesCode/framework/jobs"
 )
 
 const exportSweepInterval = time.Hour

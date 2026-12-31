@@ -22,17 +22,17 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/identity/authtest"
-	"example.com/you/framework/internal/scaffold/starter/internal/config"
-	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
-	"example.com/you/framework/internal/scaffold/starter/internal/progress"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/events"
-	"example.com/you/framework/outbox"
-	"example.com/you/framework/postgres"
-	"example.com/you/framework/problem"
-	"example.com/you/framework/rabbit"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/identity/authtest"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/config"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/db/migrations"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/progress"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/events"
+	"github.com/JakeWritesCode/framework/outbox"
+	"github.com/JakeWritesCode/framework/postgres"
+	"github.com/JakeWritesCode/framework/problem"
+	"github.com/JakeWritesCode/framework/rabbit"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 const (

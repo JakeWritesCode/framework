@@ -12,7 +12,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
-	"example.com/you/framework/problem"
+	"github.com/JakeWritesCode/framework/problem"
 )
 
 // MCP scopes used by the protected resource metadata and bearer checks.

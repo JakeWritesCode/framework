@@ -7,9 +7,9 @@ import (
 	"net/http"
 	"strings"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
-	"example.com/you/framework/problem"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/domain"
+	"github.com/JakeWritesCode/framework/problem"
 )
 
 func classifyError(err error) problem.Problem {

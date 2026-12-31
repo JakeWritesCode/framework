@@ -1,4 +1,4 @@
-module example.com/you/framework
+module github.com/JakeWritesCode/framework
 
 go 1.26.12
 

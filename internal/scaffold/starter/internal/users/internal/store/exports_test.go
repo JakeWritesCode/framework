@@ -9,9 +9,9 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 
-	"example.com/you/framework/apptest"
-	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
-	"example.com/you/framework/outbox"
+	"github.com/JakeWritesCode/framework/apptest"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/db/migrations"
+	"github.com/JakeWritesCode/framework/outbox"
 )
 
 type failingInserter struct{}

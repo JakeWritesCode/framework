@@ -9,10 +9,10 @@ import (
 	"os/signal"
 	"syscall"
 
-	"example.com/you/framework/internal/scaffold/starter/internal/config"
-	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
-	"example.com/you/framework/postgres"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/config"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/db/migrations"
+	"github.com/JakeWritesCode/framework/postgres"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 func main() {

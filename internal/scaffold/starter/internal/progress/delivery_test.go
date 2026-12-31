@@ -13,12 +13,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 
-	"example.com/you/framework/apptest"
-	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/events"
-	"example.com/you/framework/outbox"
-	"example.com/you/framework/rabbit"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/apptest"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/db/migrations"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/events"
+	"github.com/JakeWritesCode/framework/outbox"
+	"github.com/JakeWritesCode/framework/rabbit"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 func progressRabbitURL(t *testing.T) string {

@@ -13,10 +13,10 @@ import (
 	"github.com/go-chi/chi/v5"
 	nethttpmiddleware "github.com/oapi-codegen/nethttp-middleware"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress/api"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/domain"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/ingress/api"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 // Config configures the users HTTP ingress middleware.

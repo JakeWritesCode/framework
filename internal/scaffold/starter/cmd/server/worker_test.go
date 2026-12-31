@@ -12,12 +12,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"example.com/you/framework/internal/scaffold/starter/internal/config"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/events"
-	"example.com/you/framework/outbox"
-	"example.com/you/framework/postgres"
-	"example.com/you/framework/rabbit"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/config"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/events"
+	"github.com/JakeWritesCode/framework/outbox"
+	"github.com/JakeWritesCode/framework/postgres"
+	"github.com/JakeWritesCode/framework/rabbit"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 func TestWorkerIdleHealthyWithoutOIDCSettings(t *testing.T) {

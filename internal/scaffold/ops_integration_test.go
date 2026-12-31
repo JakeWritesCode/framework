@@ -19,8 +19,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"gopkg.in/yaml.v3"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/identity/authtest"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/identity/authtest"
 )
 
 type opsDashboard struct {

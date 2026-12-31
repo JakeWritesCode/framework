@@ -19,9 +19,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 
-	"example.com/you/framework/identity/authtest"
-	"example.com/you/framework/problem"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/identity/authtest"
+	"github.com/JakeWritesCode/framework/problem"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 type memoryStore struct {

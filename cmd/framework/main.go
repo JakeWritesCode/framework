@@ -9,7 +9,7 @@ import (
 	"io"
 	"os"
 
-	"example.com/you/framework/internal/scaffold"
+	"github.com/JakeWritesCode/framework/internal/scaffold"
 )
 
 func main() {

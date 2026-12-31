@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/you/framework/postgres"
+	"github.com/JakeWritesCode/framework/postgres"
 )
 
 // Postgres is an isolated schema in the dedicated test database with a pool

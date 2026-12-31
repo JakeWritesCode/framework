@@ -21,16 +21,16 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
-	"example.com/you/framework/apptest"
-	"example.com/you/framework/identity"
-	"example.com/you/framework/identity/authtest"
-	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress/api"
-	"example.com/you/framework/jobs"
-	"example.com/you/framework/outbox"
-	"example.com/you/framework/problem"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/apptest"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/identity/authtest"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/db/migrations"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/domain"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/ingress/api"
+	"github.com/JakeWritesCode/framework/jobs"
+	"github.com/JakeWritesCode/framework/outbox"
+	"github.com/JakeWritesCode/framework/problem"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 const (

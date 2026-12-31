@@ -9,20 +9,18 @@ subscriber and host telemetry. Generate or extend projects with
 
 ## Generate a project
 
-These commands run from the root of a new Go module. `v0.1.0` is the planned
-published version and is not published yet; until then use a local candidate
-tool (the repository's `make test-starter` demonstrates installing one from a
-temporary module proxy) or replace the version with the published release.
+These commands run from the root of a new Go module. The first release is
+`v0.1.0`; use the released module path when starting a project.
 
 ```sh
 go mod init example.com/garden
-go get -tool example.com/you/framework/cmd/framework@v0.1.0
+go get -tool github.com/JakeWritesCode/framework/cmd/framework@v0.1.0
 go tool framework init --with users
 ```
 
 `init` checks for conflicts before writing, rewrites project imports while
-keeping `example.com/you/framework` imports, pins the OpenAPI generator and
-runs `go mod tidy`. In an existing module with numbered migrations, use
+keeping `github.com/JakeWritesCode/framework` imports, pins the OpenAPI
+generator and runs `go mod tidy`. In an existing module with numbered migrations, use
 `go tool framework add users` instead: it allocates the next migration numbers,
 leaves hand-written host files and existing data untouched, and prints the host
 wiring to apply. Use `go tool framework startapp invoices` to scaffold an

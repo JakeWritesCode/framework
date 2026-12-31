@@ -20,7 +20,7 @@ import (
 
 const (
 	// FrameworkModule is the import path of the framework module.
-	FrameworkModule = "example.com/you/framework"
+	FrameworkModule = "github.com/JakeWritesCode/framework"
 	// StarterImportPrefix is the module-local prefix rewritten to the project path.
 	StarterImportPrefix = FrameworkModule + "/internal/scaffold/starter"
 	// OapiCodegenPackage is the pinned generator tool added to generated modules.
@@ -332,9 +332,9 @@ func addUsersWiring(modulePath string, migrations []Migration) string {
 	}
 	builder.WriteString("\nHost wiring changes:\n")
 	builder.WriteString("\nImports:\n")
-	builder.WriteString("  \"example.com/you/framework/identity\"\n")
-	builder.WriteString("  \"example.com/you/framework/jobs\"\n")
-	builder.WriteString("  \"example.com/you/framework/outbox\"\n")
+	builder.WriteString("  \"github.com/JakeWritesCode/framework/identity\"\n")
+	builder.WriteString("  \"github.com/JakeWritesCode/framework/jobs\"\n")
+	builder.WriteString("  \"github.com/JakeWritesCode/framework/outbox\"\n")
 	builder.WriteString("  \"" + modulePath + "/internal/db/migrations\"\n")
 	builder.WriteString("  \"" + modulePath + "/internal/users\"\n")
 	builder.WriteString("\nDatabase and readiness:\n")

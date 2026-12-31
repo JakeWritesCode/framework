@@ -11,7 +11,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"example.com/you/framework/outbox"
+	"github.com/JakeWritesCode/framework/outbox"
 )
 
 // Publisher publishes outbox envelopes to a durable topic exchange with

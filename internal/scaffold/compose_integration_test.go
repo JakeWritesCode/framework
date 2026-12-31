@@ -25,8 +25,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/identity/authtest"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/identity/authtest"
 )
 
 func TestGeneratedComposeStack(t *testing.T) {

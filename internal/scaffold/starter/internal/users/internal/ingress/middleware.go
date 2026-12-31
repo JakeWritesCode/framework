@@ -12,8 +12,8 @@ import (
 
 	"golang.org/x/time/rate"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/problem"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/problem"
 )
 
 const (

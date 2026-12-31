@@ -23,8 +23,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"example.com/you/framework/apptest"
-	"example.com/you/framework/outbox"
+	"github.com/JakeWritesCode/framework/apptest"
+	"github.com/JakeWritesCode/framework/outbox"
 )
 
 func testRabbitURL(t *testing.T) string {

@@ -12,8 +12,8 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
-	userjobs "example.com/you/framework/internal/scaffold/starter/internal/users/internal/jobs"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/domain"
+	userjobs "github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/jobs"
 )
 
 const exportRetention = 24 * time.Hour

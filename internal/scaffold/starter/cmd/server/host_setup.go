@@ -14,12 +14,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/internal/scaffold/starter/internal/config"
-	"example.com/you/framework/internal/scaffold/starter/internal/users"
-	"example.com/you/framework/jobs"
-	"example.com/you/framework/problem"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/config"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users"
+	"github.com/JakeWritesCode/framework/jobs"
+	"github.com/JakeWritesCode/framework/problem"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 type hostMetrics struct {

@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"example.com/you/framework/identity/authtest"
+	"github.com/JakeWritesCode/framework/identity/authtest"
 )
 
 func TestComposeStackSmoke(t *testing.T) {

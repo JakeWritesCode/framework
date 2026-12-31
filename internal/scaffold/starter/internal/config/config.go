@@ -11,10 +11,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/you/framework/outbox"
-	"example.com/you/framework/postgres"
-	"example.com/you/framework/rabbit"
-	"example.com/you/framework/telemetry"
+	"github.com/JakeWritesCode/framework/outbox"
+	"github.com/JakeWritesCode/framework/postgres"
+	"github.com/JakeWritesCode/framework/rabbit"
+	"github.com/JakeWritesCode/framework/telemetry"
 )
 
 // Config is the API host configuration needed to run serve.

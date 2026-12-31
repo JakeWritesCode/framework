@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/events"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/events"
 )
 
 type stubProfiles struct{}

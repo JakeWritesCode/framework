@@ -11,12 +11,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"example.com/you/framework/identity"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/ingress"
-	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/store"
-	"example.com/you/framework/jobs"
-	"example.com/you/framework/outbox"
+	"github.com/JakeWritesCode/framework/identity"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/domain"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/ingress"
+	"github.com/JakeWritesCode/framework/internal/scaffold/starter/internal/users/internal/store"
+	"github.com/JakeWritesCode/framework/jobs"
+	"github.com/JakeWritesCode/framework/outbox"
 )
 
 // Config configures the users application.

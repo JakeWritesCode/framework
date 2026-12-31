@@ -18,7 +18,7 @@ import (
 	"github.com/lestrrat-go/jwx/v3/jwt"
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 
-	"example.com/you/framework/problem"
+	"github.com/JakeWritesCode/framework/problem"
 )
 
 // API scopes used by the direct HTTP API.
