@@ -3,7 +3,8 @@
 // the JSON log body. Keep service/environment in sync with the deployment.
 
 discovery.docker "app" {
-	host = "unix:///var/run/docker.sock"
+	host             = "unix:///var/run/docker.sock"
+	refresh_interval = "5s"
 
 	filter {
 		name   = "label"

@@ -386,6 +386,32 @@ limits_config:
 	waitPrometheusQuery(t, ctx, promBase,
 		`framework_river_job_attempts_total{service="garden", environment="development", role="worker", kind="users.export", outcome="error"}`,
 		30*time.Second)
+	// Generate another export after a baseline scrape so duration histograms
+	// have an observed increase in a rate window.
+	secondExportResp, secondExportBody := request(http.MethodPost, "/v1/users/me/exports", tokenAWrite, "ops-trace-2")
+	if secondExportResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("second ops export status = %d: %s", secondExportResp.StatusCode, secondExportBody)
+	}
+	var secondExport struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(secondExportBody, &secondExport); err != nil {
+		t.Fatalf("decode second ops export: %v", err)
+	}
+	waitForIntegration(t, "second export ready", 40*time.Second, func() bool {
+		resp, body := request(http.MethodGet, "/v1/users/me/exports/"+secondExport.ID, tokenARead, "")
+		if resp.StatusCode != http.StatusOK {
+			return false
+		}
+		var result struct {
+			Status string `json:"status"`
+		}
+		return json.Unmarshal(body, &result) == nil && result.Status == "ready"
+	})
+	waitPrometheusQuery(t, ctx, promBase,
+		`framework_river_job_duration_seconds_count{service="garden", environment="development", role="worker", kind="users.export"}`,
+		30*time.Second)
+	time.Sleep(6 * time.Second)
 	if results, err := queryPrometheus(ctx, promBase,
 		`framework_rabbit_publish_total{service="garden", environment="development"}`); err != nil {
 		t.Fatalf("query broker-free Rabbit publish metric: %v", err)
@@ -819,7 +845,7 @@ func waitPrometheusQuery(t *testing.T, ctx context.Context, base, expr string, t
 	for {
 		results, err := queryPrometheus(ctx, base, expr)
 		lastResults = results
-		if err == nil && len(results) > 0 && finiteQueryResults(results) {
+		if err == nil && len(results) > 0 && finiteQueryResults(expr, results) {
 			return results
 		}
 		lastErr = err
@@ -833,7 +859,9 @@ func waitPrometheusQuery(t *testing.T, ctx context.Context, base, expr string, t
 	}
 }
 
-func finiteQueryResults(results []opsQueryResult) bool {
+func finiteQueryResults(expr string, results []opsQueryResult) bool {
+	allowNaN := strings.Contains(expr, "histogram_quantile")
+	hasFinite := false
 	for _, result := range results {
 		if len(result.Value) != 2 {
 			return false
@@ -843,11 +871,18 @@ func finiteQueryResults(results []opsQueryResult) bool {
 			return false
 		}
 		parsed, err := strconv.ParseFloat(value, 64)
-		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		if err != nil || math.IsInf(parsed, 0) {
 			return false
 		}
+		if math.IsNaN(parsed) {
+			if !allowNaN {
+				return false
+			}
+			continue
+		}
+		hasFinite = true
 	}
-	return true
+	return hasFinite
 }
 
 func mustLokiQuery(t *testing.T, ctx context.Context, base, logQL string) []opsLokiStream {
