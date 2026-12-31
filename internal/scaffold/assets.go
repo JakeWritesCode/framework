@@ -33,6 +33,7 @@ import "embed"
 //go:embed starter/internal/db/migrations/00005_outbox_transport_retries.sql
 //go:embed starter/internal/db/migrations/00006_river.sql
 //go:embed starter/internal/db/migrations/00007_user_exports.sql
+//go:embed starter/internal/db/migrations/00008_user_export_failed.sql
 //go:embed starter/internal/db/migrations/migrations.go
 //go:embed starter/internal/progress/app.go
 //go:embed starter/internal/progress/delivery_test.go
@@ -53,6 +54,7 @@ import "embed"
 //go:embed starter/internal/users/internal/ingress/mcp.go
 //go:embed starter/internal/users/internal/ingress/middleware.go
 //go:embed starter/internal/users/internal/ingress/problem.go
+//go:embed starter/internal/users/internal/jobs/export.go
 //go:embed starter/internal/users/internal/store/accounts.go
 //go:embed starter/internal/users/internal/store/exports.go
 //go:embed starter/internal/users/internal/store/store.go
@@ -105,6 +107,7 @@ var starterManifest = []string{
 	"starter/internal/db/migrations/00005_outbox_transport_retries.sql",
 	"starter/internal/db/migrations/00006_river.sql",
 	"starter/internal/db/migrations/00007_user_exports.sql",
+	"starter/internal/db/migrations/00008_user_export_failed.sql",
 	"starter/internal/db/migrations/migrations.go",
 	"starter/internal/progress/app.go",
 	"starter/internal/progress/delivery_test.go",
@@ -125,6 +128,7 @@ var starterManifest = []string{
 	"starter/internal/users/internal/ingress/mcp.go",
 	"starter/internal/users/internal/ingress/middleware.go",
 	"starter/internal/users/internal/ingress/problem.go",
+	"starter/internal/users/internal/jobs/export.go",
 	"starter/internal/users/internal/store/accounts.go",
 	"starter/internal/users/internal/store/exports.go",
 	"starter/internal/users/internal/store/store.go",

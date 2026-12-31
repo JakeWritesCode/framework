@@ -63,7 +63,11 @@ docker compose up -d --build --wait
 
 One immutable image runs `migrate`, `api` and `worker`. The one-off migration
 job must succeed before both long-running services start; Postgres data stays
-in a named volume. Only the API publishes a loopback HTTP port; the worker,
+in a named volume. The RabbitMQ service pins the stable hostname `rabbitmq` so
+its node identity and durable volume survive container replacement. If you
+upgrade an existing deployment that used an earlier Compose file, export the
+broker definitions or back up the old node data before switching; changing the
+node name starts RabbitMQ with a fresh mnesia directory on the same volume. Only the API publishes a loopback HTTP port; the worker,
 admin metrics (`:9090` and `:9091`) and database ports stay private. For Go
 development instead, run against the bundled Postgres:
 

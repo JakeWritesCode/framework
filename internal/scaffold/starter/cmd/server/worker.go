@@ -230,6 +230,10 @@ func (w *workerHost) run(ctx context.Context) error {
 	)
 
 	listenerCtx, stopListeners := context.WithCancel(context.Background())
+	defer stopListeners()
+	defer func() { _ = w.adminListener.Close() }()
+	defer w.pool.Close()
+
 	var listeners sync.WaitGroup
 	if w.rabbit.URL != "" {
 		for _, subscription := range w.subscriptions {
@@ -241,71 +245,154 @@ func (w *workerHost) run(ctx context.Context) error {
 		}
 	}
 
-	if w.jobClient != nil {
-		if err := w.jobClient.Start(context.WithoutCancel(ctx)); err != nil {
-			stopListeners()
-			listeners.Wait()
-			w.pool.Close()
-			return fmt.Errorf("start worker job client: %w", err)
-		}
-		w.logger.Info("worker jobs started")
-	}
-
 	adminResult := make(chan error, 1)
 	go func() {
 		adminResult <- normalizeServeError(w.adminServer.Serve(w.adminListener))
 	}()
 
+	if w.jobClient != nil {
+		startResult := make(chan error, 1)
+		go func() {
+			startResult <- w.jobClient.Start(context.WithoutCancel(ctx))
+		}()
+		select {
+		case err := <-startResult:
+			if err != nil {
+				stopListeners()
+				listeners.Wait()
+				_ = w.adminServer.Close()
+				w.drainAdminResult(adminResult)
+				return fmt.Errorf("start worker job client: %w", err)
+			}
+			w.logger.Info("worker jobs started")
+		case <-ctx.Done():
+			hardCtx, cancelHard := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = w.jobClient.StopAndCancel(hardCtx)
+			cancelHard()
+			select {
+			case <-startResult:
+			case <-time.After(2 * time.Second):
+			}
+			stopListeners()
+			listeners.Wait()
+			_ = w.adminServer.Close()
+			w.drainAdminResult(adminResult)
+			return nil
+		}
+	}
+
 	var errs []error
+	adminExited := false
 	select {
 	case <-ctx.Done():
 	case err := <-adminResult:
+		adminExited = true
 		if err != nil {
 			errs = append(errs, fmt.Errorf("worker admin server: %w", err))
 		}
 	}
 
+	// Signal shutdown immediately: mark not ready, stop fetching new jobs and
+	// interrupt broker listeners before draining admin connections.
 	w.draining.Store(true)
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), w.cfg.ShutdownTimeout)
-	defer cancel()
-	if err := w.adminServer.Shutdown(shutdownCtx); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			_ = w.adminServer.Close()
-		}
-		errs = append(errs, err)
+	stopListeners()
+
+	timeout := w.cfg.ShutdownTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
+	cancelBudget := min(2*time.Second, timeout/4)
+	if cancelBudget <= 0 {
+		cancelBudget = timeout / 2
+	}
+	graceTimeout := timeout - cancelBudget
+	if graceTimeout <= 0 {
+		graceTimeout = timeout / 2
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	graceCtx, cancelGrace := context.WithTimeout(context.Background(), graceTimeout)
+	defer cancelGrace()
+
+	var mu sync.Mutex
+	addErr := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+
+	var shutdownWG sync.WaitGroup
+	if !adminExited {
+		shutdownWG.Add(1)
+		go func() {
+			defer shutdownWG.Done()
+			if err := w.adminServer.Shutdown(shutdownCtx); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					_ = w.adminServer.Close()
+				}
+				addErr(err)
+			}
+			select {
+			case err := <-adminResult:
+				if err != nil {
+					addErr(fmt.Errorf("worker admin server: %w", err))
+				}
+			case <-shutdownCtx.Done():
+			}
+		}()
+	}
+
+	shutdownWG.Add(1)
+	go func() {
+		defer shutdownWG.Done()
+		listeners.Wait()
+	}()
+
+	if w.jobClient != nil {
+		shutdownWG.Add(1)
+		go func() {
+			defer shutdownWG.Done()
+			if err := w.jobClient.Stop(graceCtx); err != nil {
+				w.logger.Warn("worker jobs did not drain before shutdown deadline", "error_class", "shutdown_timeout")
+				if cancelErr := w.jobClient.StopAndCancel(shutdownCtx); cancelErr != nil {
+					addErr(fmt.Errorf("cancel worker jobs: %w", cancelErr))
+				}
+			}
+		}()
+	}
+
+	allDone := make(chan struct{})
+	go func() {
+		shutdownWG.Wait()
+		close(allDone)
+	}()
+	select {
+	case <-allDone:
+	case <-shutdownCtx.Done():
+		_ = w.adminServer.Close()
+		addErr(errors.New("worker shutdown did not complete before timeout"))
+		select {
+		case <-allDone:
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	w.logger.Info("worker stopped")
+	mu.Lock()
+	defer mu.Unlock()
+	return errors.Join(errs...)
+}
+
+func (w *workerHost) drainAdminResult(adminResult <-chan error) {
 	select {
 	case err := <-adminResult:
 		if err != nil {
-			errs = append(errs, fmt.Errorf("worker admin server: %w", err))
+			w.logger.Warn("worker admin server stopped", "error_class", "admin_failed")
 		}
-	default:
+	case <-time.After(2 * time.Second):
 	}
-
-	stopListeners()
-	listenersDone := make(chan struct{})
-	go func() {
-		listeners.Wait()
-		close(listenersDone)
-	}()
-	select {
-	case <-listenersDone:
-	case <-shutdownCtx.Done():
-		errs = append(errs, errors.New("worker listeners did not stop before shutdown timeout"))
-	}
-	if w.jobClient != nil {
-		if err := w.jobClient.Stop(shutdownCtx); err != nil {
-			w.logger.Warn("worker jobs did not drain before shutdown timeout", "error_class", "shutdown_timeout")
-			hardCtx, cancelHard := context.WithTimeout(context.Background(), 2*time.Second)
-			if cancelErr := w.jobClient.StopAndCancel(hardCtx); cancelErr != nil {
-				errs = append(errs, fmt.Errorf("cancel worker jobs: %w", cancelErr))
-			}
-			cancelHard()
-		}
-	}
-	w.pool.Close()
-	w.logger.Info("worker stopped")
-	return errors.Join(errs...)
 }
 
 func (w *workerHost) runSubscription(ctx context.Context, subscription rabbit.Subscription) {

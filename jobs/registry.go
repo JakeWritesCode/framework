@@ -90,8 +90,10 @@ func (r *Registry) queues() (map[string]river.QueueConfig, error) {
 			queues[name] = config
 		}
 	}
-	if len(queues) == 0 && !r.Empty() {
-		queues[river.QueueDefault] = river.QueueConfig{MaxWorkers: 1}
+	if !r.Empty() {
+		if _, configured := queues[river.QueueDefault]; !configured {
+			queues[river.QueueDefault] = river.QueueConfig{MaxWorkers: 1}
+		}
 	}
 	return queues, nil
 }

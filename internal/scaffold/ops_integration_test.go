@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -398,9 +399,43 @@ limits_config:
 		t.Fatalf("broker-free Rabbit consume metrics present: %+v", results)
 	}
 	// Alloy collected both containers into Loki, and only bounded labels are indexed.
+	// Start an unrelated project's api container with a marker. Alloy must
+	// only collect containers that opted in with the deployment labels.
+	unrelatedName := "unrelated-api-" + suffix
+	unrelatedCtx, unrelatedCancel := context.WithTimeout(ctx, 30*time.Second)
+	if out, err := exec.CommandContext(unrelatedCtx, "docker", "run", "--rm", "-d",
+		"--name", unrelatedName,
+		"--label", "com.docker.compose.project=unrelated-project",
+		"--label", "com.docker.compose.service=api",
+		"alpine:3.22", "sh", "-c", "while true; do echo unrelated-collector-marker; sleep 1; done",
+	).CombinedOutput(); err != nil {
+		unrelatedCancel()
+		t.Fatalf("start unrelated api container: %v\n%s", err, out)
+	}
+	unrelatedCancel()
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cleanupCancel()
+		_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", unrelatedName).Run()
+	})
 	waitLokiQuery(t, ctx, lokiBase,
 		`{service="garden", environment="development", role="worker"} | json | correlation_id="ops-trace-1"`,
 		60*time.Second)
+	if leaked := mustLokiQuery(t, ctx, lokiBase, `{service="garden"} |= "unrelated-collector-marker"`); len(leaked) != 0 {
+		t.Fatalf("Alloy collected unrelated project logs: %+v", leaked)
+	}
+	alloyLogs := strings.ToLower(stack.logs(ctx, "alloy"))
+	if strings.Contains(alloyLogs, "status=400") || strings.Contains(alloyLogs, "400 bad request") {
+		t.Fatalf("Alloy reported rejected Loki batches:\n%s", stack.logs(ctx, "alloy"))
+	}
+	// Refresh request metrics immediately before evaluating the range panels.
+	refreshResp, refreshBody := request(http.MethodGet, "/v1/users/me", tokenARead, "ops-profile-read-2")
+	if refreshResp.StatusCode != http.StatusOK {
+		t.Fatalf("refreshing profile for dashboard evaluation failed: %d %s", refreshResp.StatusCode, refreshBody)
+	}
+	waitPrometheusQuery(t, ctx, promBase,
+		`framework_http_requests_total{service="garden", environment="development", role="api", route="/v1/users/me", status_class="2xx"}`,
+		30*time.Second)
 	evaluateOpsDashboard(t, ctx, apiDashboard, promBase, lokiBase, false)
 	evaluateOpsDashboard(t, ctx, backgroundDashboard, promBase, lokiBase, false)
 	streams := mustLokiQuery(t, ctx, lokiBase,
@@ -617,22 +652,27 @@ func validateGeneratedOps(t *testing.T, ctx context.Context, projectDir string) 
 					t.Fatalf("%s dashboard panel %q has empty query", name, panel.Title)
 				}
 				if !strings.Contains(expr, `service="$service"`) ||
-					!strings.Contains(expr, `environment="$environment"`) ||
-					(!strings.Contains(expr, `role="$role"`) && !strings.Contains(expr, `role="api"`)) {
-					t.Fatalf("%s dashboard panel %q does not filter service/environment/role: %s", name, panel.Title, expr)
+					!strings.Contains(expr, `environment="$environment"`) {
+					t.Fatalf("%s dashboard panel %q does not filter service/environment: %s", name, panel.Title, expr)
+				}
+				if panel.Title != "Correlated logs (all roles)" &&
+					!strings.Contains(expr, `role="$role"`) &&
+					!strings.Contains(expr, `role="api"`) &&
+					!strings.Contains(expr, `role="worker"`) {
+					t.Fatalf("%s dashboard panel %q does not filter role: %s", name, panel.Title, expr)
 				}
 				if panel.Type == "logs" && !strings.Contains(expr, "correlation_id") {
 					t.Fatalf("%s dashboard log panel %q is not correlation-filtered: %s", name, panel.Title, expr)
 				}
 			}
 		}
-		requiredAPI := []string{"Request rate", "Request p95 latency", "5xx responses", "MCP failures", "API pool waits", "Process memory", "Correlated API logs"}
+		requiredAPI := []string{"Request rate", "Request p95 latency", "5xx responses", "MCP failures", "API pool waits", "Process memory", "Correlated API logs", "Correlated logs (all roles)"}
 		requiredBackground := []string{
 			"Worker health", "Worker pool waits", "River queue depth", "River oldest ready age",
 			"Job duration p95", "Job retries", "Job failures", "Outbox pending (API relay)",
 			"Outbox oldest pending age (API relay)", "Outbox publishes (API relay)",
 			"Rabbit publishes (optional RabbitMQ)", "Rabbit consumes (optional RabbitMQ)",
-			"Correlated worker logs",
+			"Correlated worker logs", "Correlated logs (all roles)", "River scrape health",
 		}
 		required := requiredAPI
 		if name == "background" {
@@ -712,7 +752,7 @@ func substituteDashboardExpr(expr string, values map[string]string) string {
 		"${environment}", values["environment"], "$environment", values["environment"],
 		"${role}", values["role"], "$role", values["role"],
 		"${correlation_id}", values["correlation_id"], "$correlation_id", values["correlation_id"],
-		"$__rate_interval", "1m",
+		"$__rate_interval", "5m",
 	}
 	return strings.NewReplacer(replacements...).Replace(expr)
 }
@@ -775,19 +815,39 @@ func waitPrometheusQuery(t *testing.T, ctx context.Context, base, expr string, t
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	var lastErr error
+	var lastResults []opsQueryResult
 	for {
 		results, err := queryPrometheus(ctx, base, expr)
-		if err == nil && len(results) > 0 {
+		lastResults = results
+		if err == nil && len(results) > 0 && finiteQueryResults(results) {
 			return results
 		}
 		lastErr = err
 		if time.Now().After(deadline) {
 			up, _ := queryPrometheus(ctx, base, "up")
 			upJSON, _ := json.Marshal(up)
-			t.Fatalf("timed out waiting for Prometheus query %s (last error: %v, up=%s)", expr, lastErr, upJSON)
+			resultsJSON, _ := json.Marshal(lastResults)
+			t.Fatalf("timed out waiting for Prometheus query %s (last error: %v, results=%s, up=%s)", expr, lastErr, resultsJSON, upJSON)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+func finiteQueryResults(results []opsQueryResult) bool {
+	for _, result := range results {
+		if len(result.Value) != 2 {
+			return false
+		}
+		value, ok := result.Value[1].(string)
+		if !ok {
+			return false
+		}
+		parsed, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return false
+		}
+	}
+	return true
 }
 
 func mustLokiQuery(t *testing.T, ctx context.Context, base, logQL string) []opsLokiStream {

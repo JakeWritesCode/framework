@@ -1,9 +1,8 @@
 SHELL := /bin/sh
 export GOTOOLCHAIN := go1.26.12
-TEST_COMPOSE := docker compose -f compose.test.yaml -p framework-test
 GENERATED_API := internal/scaffold/starter/internal/users/internal/ingress/api/api.gen.go
 
-.PHONY: check check-ci check-generated generate test-postgres test-rabbit test-starter test-compose test-ops
+.PHONY: check check-ci check-generated generate prepare-test-modules test-postgres test-rabbit test-starter test-compose test-ops
 
 check:
 	go build ./...
@@ -32,11 +31,16 @@ check-generated:
 		exit 1; \
 	fi
 
+prepare-test-modules:
+	@go mod tidy -diff
+
 test-postgres:
 	@set -eu; \
-	trap '$(TEST_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
-	$(TEST_COMPOSE) up -d --wait postgres; \
-	port=$$($(TEST_COMPOSE) port postgres 5432 | awk -F: '{print $$NF}'); \
+	project="framework-test-$$(date +%s)-$$$$"; \
+	compose() { docker compose -f compose.test.yaml -p "$$project" "$$@"; }; \
+	trap 'compose down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
+	compose up -d --wait postgres; \
+	port=$$(compose port postgres 5432 | awk -F: '{print $$NF}'); \
 	test -n "$$port" || { echo "postgres test port not found" >&2; exit 1; }; \
 	FRAMEWORK_REQUIRE_POSTGRES=1 \
 	FRAMEWORK_TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$$port/postgres?sslmode=disable" \
@@ -44,10 +48,12 @@ test-postgres:
 
 test-rabbit:
 	@set -eu; \
-	trap '$(TEST_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
-	$(TEST_COMPOSE) up -d --wait postgres rabbitmq; \
-	port=$$($(TEST_COMPOSE) port postgres 5432 | awk -F: '{print $$NF}'); \
-	rabbit_port=$$($(TEST_COMPOSE) port rabbitmq 5672 | awk -F: '{print $$NF}'); \
+	project="framework-test-$$(date +%s)-$$$$"; \
+	compose() { docker compose -f compose.test.yaml -p "$$project" "$$@"; }; \
+	trap 'compose down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
+	compose up -d --wait postgres rabbitmq; \
+	port=$$(compose port postgres 5432 | awk -F: '{print $$NF}'); \
+	rabbit_port=$$(compose port rabbitmq 5672 | awk -F: '{print $$NF}'); \
 	test -n "$$port" || { echo "postgres test port not found" >&2; exit 1; }; \
 	test -n "$$rabbit_port" || { echo "rabbitmq test port not found" >&2; exit 1; }; \
 	FRAMEWORK_REQUIRE_POSTGRES=1 \
@@ -56,13 +62,14 @@ test-rabbit:
 	FRAMEWORK_TEST_RABBIT_URL="amqp://framework:framework@127.0.0.1:$$rabbit_port/" \
 	go test -race -count=1 ./...
 
-test-starter:
+test-starter: prepare-test-modules
 	@set -eu; \
-	trap '$(TEST_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
-	go mod download; \
-	$(TEST_COMPOSE) up -d --wait postgres rabbitmq; \
-	port=$$($(TEST_COMPOSE) port postgres 5432 | awk -F: '{print $$NF}'); \
-	rabbit_port=$$($(TEST_COMPOSE) port rabbitmq 5672 | awk -F: '{print $$NF}'); \
+	project="framework-test-$$(date +%s)-$$$$"; \
+	compose() { docker compose -f compose.test.yaml -p "$$project" "$$@"; }; \
+	trap 'compose down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
+	compose up -d --wait postgres rabbitmq; \
+	port=$$(compose port postgres 5432 | awk -F: '{print $$NF}'); \
+	rabbit_port=$$(compose port rabbitmq 5672 | awk -F: '{print $$NF}'); \
 	test -n "$$port" || { echo "postgres test port not found" >&2; exit 1; }; \
 	test -n "$$rabbit_port" || { echo "rabbitmq test port not found" >&2; exit 1; }; \
 	GOWORK=off \
@@ -73,10 +80,10 @@ test-starter:
 	FRAMEWORK_TEST_RABBIT_URL="amqp://framework:framework@127.0.0.1:$$rabbit_port/" \
 	go test -race -count=1 ./internal/scaffold
 
-test-compose:
+test-compose: prepare-test-modules
 	@set -eu; \
 	GOWORK=off FRAMEWORK_TEST_COMPOSE=1 go test -race -count=1 ./internal/scaffold -run TestGeneratedComposeStack
 
-test-ops:
+test-ops: prepare-test-modules
 	@set -eu; \
 	GOWORK=off FRAMEWORK_TEST_OPS=1 go test -race -count=1 ./internal/scaffold -run TestGeneratedOpsDashboards

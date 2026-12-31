@@ -17,7 +17,7 @@ import (
 var Files embed.FS
 
 // RequiredVersion is the latest schema version serving requires.
-const RequiredVersion int64 = 7
+const RequiredVersion int64 = 8
 
 // Up applies all pending migrations.
 func Up(ctx context.Context, pool *pgxpool.Pool) error {

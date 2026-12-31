@@ -8,11 +8,14 @@ outside the application Compose project.
   adds the indexed `service`, `environment` and `role` labels. Mount it as the
   external Prometheus configuration and keep the labels in sync with
   `SERVICE_NAME`, `ENVIRONMENT` and the Compose services.
-- `alloy/config.alloy` tails Docker logs for the `api` and `worker` Compose
-  services and sends them to Loki. Only `service`, `environment`, `role` and
-  `app` become indexed labels; request, correlation, job and event IDs stay in
-  the JSON body. Mount `/var/run/docker.sock` read-only and point `loki.write`
-  at your Loki endpoint.
+- `alloy/config.alloy` tails only Docker containers that opt in with the
+  `framework.logs=true` label, using `framework.role` (`api` or `worker`),
+  `framework.service` and `framework.environment` labels set by
+  `compose.yaml`. Only `service`, `environment`, `role` and `app` become
+  indexed labels; request, correlation, job and event IDs stay in the JSON
+  body. Compose services default to JSON logs; native Go development keeps
+  text logs unless `LOG_FORMAT=json` is set. Mount `/var/run/docker.sock`
+  read-only and point `loki.write` at your Loki endpoint.
 - `grafana/provisioning/dashboards/dashboards.yaml` provisions every JSON file
   in `grafana/dashboards/`. Mount that directory at
   `/var/lib/grafana/dashboards`.

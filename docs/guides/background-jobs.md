@@ -5,13 +5,20 @@ database. The API host receives an insert-only client; the worker host owns the
 running client, queue concurrency and scheduler. The starter's `users` export
 and expired-export sweep are the worked example.
 
-## Register a job in an app
+## Add an app-local jobs package
 
-Keep typed arguments and the worker in the app's `internal/ingress` package.
-Arguments carry stable IDs and the caller's correlation ID, never large
-payloads or secrets.
+Keep River job arguments and queue options in the app's own
+`internal/jobs` package so both the store and ingress can use them without
+making the domain import River. Put typed job states and rules in `domain`.
 
 ```go
+// internal/invoices/internal/jobs/jobs.go
+package jobs // imported as appjobs
+
+import "github.com/riverqueue/river"
+
+const Queue = "invoices"
+
 type RebuildArgs struct {
     RecordID      string `json:"record_id"`
     CorrelationID string `json:"correlation_id"`
@@ -20,32 +27,61 @@ type RebuildArgs struct {
 func (RebuildArgs) Kind() string { return "invoices.rebuild" }
 
 func (RebuildArgs) InsertOpts() river.InsertOpts {
-    return river.InsertOpts{Queue: "invoices", MaxAttempts: 3}
+    return river.InsertOpts{Queue: Queue, MaxAttempts: 3}
 }
 
-type RebuildWorker struct {
-    river.WorkerDefaults[RebuildArgs]
-    invoices *domain.Service
+type SweepArgs struct {
+    CorrelationID string `json:"correlation_id"`
 }
 
-func (w *RebuildWorker) Work(ctx context.Context, job *river.Job[RebuildArgs]) error {
-    return w.invoices.Rebuild(ctx, job.Args.RecordID)
+func (SweepArgs) Kind() string { return "invoices.sweep" }
+func (SweepArgs) InsertOpts() river.InsertOpts {
+    return river.InsertOpts{Queue: Queue, MaxAttempts: 2}
 }
 ```
 
-Add the app's method and register its workers, queue concurrency and any
-periodic schedule through the shared `jobs` package:
+Implement one worker per kind in the app's `internal/ingress` package. Set an
+explicit timeout on each worker and carry only stable IDs and the caller's
+correlation ID in arguments, never large payloads or secrets.
+
+```go
+func (w *RebuildWorker) Timeout(*river.Job[appjobs.RebuildArgs]) time.Duration {
+    return 2 * time.Minute
+}
+
+func (w *RebuildWorker) Work(ctx context.Context, job *river.Job[appjobs.RebuildArgs]) error {
+    return w.invoices.Rebuild(ctx, job.Args.RecordID)
+}
+
+func (w *SweepWorker) Timeout(*river.Job[appjobs.SweepArgs]) time.Duration {
+    return time.Minute
+}
+
+func (w *SweepWorker) Work(ctx context.Context, _ *river.Job[appjobs.SweepArgs]) error {
+    _, err := w.invoices.SweepExpired(ctx)
+    return err
+}
+```
+
+Register **both** workers, the queue and the periodic sweep through the shared
+`jobs` package:
 
 ```go
 func (a *App) RegisterJobs(register jobs.Registrar) {
     register(jobs.Definition{
-        Workers: []jobs.WorkerRegistration{jobs.Worker(&ingress.RebuildWorker{...})},
-        Queues:  map[string]river.QueueConfig{"invoices": {MaxWorkers: 2}},
+        Workers: []jobs.WorkerRegistration{
+            jobs.Worker(&ingress.RebuildWorker{invoices: a.users}),
+            jobs.Worker(&ingress.SweepWorker{invoices: a.users}),
+        },
+        Queues: map[string]river.QueueConfig{
+            appjobs.Queue: {MaxWorkers: 2},
+        },
         PeriodicJobs: []*river.PeriodicJob{
             river.NewPeriodicJob(
                 river.PeriodicInterval(time.Hour),
                 func() (river.JobArgs, *river.InsertOpts) {
-                    return domain.SweepArgs{CorrelationID: rand.Text()}, &river.InsertOpts{Queue: "invoices"}
+                    return appjobs.SweepArgs{CorrelationID: rand.Text()},
+                        &river.InsertOpts{Queue: appjobs.Queue}
                 },
                 &river.PeriodicJobOpts{ID: "invoices.sweep", RunOnStart: true},
             ),
@@ -61,10 +97,16 @@ Keep app jobs out of blank `startapp` apps until the app actually needs work.
 ## Enqueue with the write
 
 In the store, call `InsertTx` in the same transaction as the application write
-using the API host's insert-only client:
+using the API host's insert-only client and propagate every error so the
+application write rolls back when enqueueing fails:
 
 ```go
-client.InsertTx(ctx, tx, RebuildArgs{RecordID: id, CorrelationID: requestID}, nil)
+if _, err := client.InsertTx(ctx, tx, appjobs.RebuildArgs{
+    RecordID:      id,
+    CorrelationID: requestID,
+}, nil); err != nil {
+    return fmt.Errorf("enqueue invoice rebuild: %w", err)
+}
 ```
 
 The request and job commit or roll back together. Return only identifiers to

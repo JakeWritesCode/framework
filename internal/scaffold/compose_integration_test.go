@@ -88,7 +88,6 @@ func TestGeneratedComposeStack(t *testing.T) {
 	rabbitPort := addrPort(t, freeLoopbackAddr(t))
 	suffix := randomSuffix(t)
 	projectName := "framework-compose-" + suffix
-	imageTag := "framework-compose-" + suffix + ":local"
 	apiAudience := "https://api.compose.test/v1"
 
 	override := `services:
@@ -131,7 +130,6 @@ func TestGeneratedComposeStack(t *testing.T) {
 			"POSTGRES_PORT=" + pgPort,
 			"RABBIT_PORT=" + rabbitPort,
 			"API_PORT=" + apiPort,
-			"APP_IMAGE=" + imageTag,
 			"DATABASE_URL=postgres://garden:garden@127.0.0.1:" + pgPort + "/garden?sslmode=disable",
 			"API_AUDIENCE=" + apiAudience,
 			"API_ALLOWED_CLIENTS=compose-api-client",
@@ -152,6 +150,7 @@ func TestGeneratedComposeStack(t *testing.T) {
 			"ENVIRONMENT=test",
 			"LOG_LEVEL=info",
 			"LOG_FORMAT=json",
+			"PROGRESS_QUEUE=progress.compose.custom",
 		}
 		if rabbitURL != "" {
 			lines = append(lines, "COMPOSE_RABBIT_URL="+rabbitURL)
@@ -211,6 +210,10 @@ SELECT 1;
 	waitHTTPStatus(t, "compose API ready", apiURL+"/readyz", http.StatusOK, 20*time.Second)
 	if !stack.workerReady(ctx) {
 		t.Fatalf("worker was not ready:\n%s", stack.logs(ctx, "worker"))
+	}
+	imageIDs := stack.consistentImageIDs(ctx)
+	if len(imageIDs) != 1 {
+		t.Fatalf("service images differ: %v", imageIDs)
 	}
 
 	apiPorts := stack.publishedPorts(ctx, "api")
@@ -364,24 +367,46 @@ SELECT 1;
 		t.Fatalf("API health after worker restart = %d, want 200", healthResp.StatusCode)
 	}
 
-	// Enable Rabbit and prove the deletion event reaches the progress listener.
+	// Enable Rabbit and prove the custom progress queue binding, durable queue
+	// state across broker container replacement, and correlated logs.
 	writeEnv("amqp://framework:framework@rabbitmq:5672/")
 	rabbitCtx, rabbitCancel := context.WithTimeout(ctx, 3*time.Minute)
-	stack.mustRun(rabbitCtx, "--profile", "rabbit", "up", "-d", "--wait")
+	stack.mustRun(rabbitCtx, "--profile", "rabbit", "up", "-d", "--force-recreate", "--wait", "rabbitmq", "api", "worker")
 	rabbitCancel()
 	waitHTTPStatus(t, "compose API ready with Rabbit", apiURL+"/readyz", http.StatusOK, 20*time.Second)
+	waitForIntegration(t, "worker progress listener started on custom queue", 20*time.Second, func() bool {
+		workerLogs := stack.logs(ctx, "worker")
+		return strings.Contains(workerLogs, `"msg":"worker listener started"`) &&
+			strings.Contains(workerLogs, `"queue":"progress.compose.custom"`)
+	})
+	workerID = strings.TrimSpace(stack.mustRun(ctx, "ps", "-q", "worker"))
+	if err := stack.stopAndCheckZero(ctx, "worker", workerID); err != nil {
+		t.Fatalf("stop worker before durable broker test: %v", err)
+	}
 	deleteResp, deleteBody := request(
 		http.MethodDelete, "/v1/users/me", tokenBWrite, "compose-delete-1",
 	)
 	if deleteResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("compose deletion status = %d: %s", deleteResp.StatusCode, deleteBody)
 	}
-	waitForIntegration(t, "Rabbit deletion consumed by worker progress listener", 20*time.Second, func() bool {
-		var count int
+	waitForIntegration(t, "outbox deletion published while worker stopped", 20*time.Second, func() bool {
+		var status string
 		err := conn.QueryRow(ctx,
-			"SELECT count(*) FROM progress WHERE user_id = $1::uuid", userB,
-		).Scan(&count)
-		return err == nil && count == 0
+			"SELECT status::text FROM outbox_events WHERE correlation_id = 'compose-delete-1'",
+		).Scan(&status)
+		return err == nil && status == "sent"
+	})
+	if count := progressCountForCompose(t, ctx, conn, userB); count != 1 {
+		t.Fatalf("progress rows while worker stopped = %d, want 1", count)
+	}
+	// Recreate the broker container without removing its named volume; stable
+	// hostname keeps the node identity so the durable queue survives.
+	recreateCtx, recreateCancel := context.WithTimeout(ctx, 2*time.Minute)
+	stack.mustRun(recreateCtx, "--profile", "rabbit", "up", "-d", "--force-recreate", "--wait", "rabbitmq")
+	recreateCancel()
+	stack.mustRun(ctx, "start", "worker")
+	waitForIntegration(t, "durable deletion survives broker replacement", 30*time.Second, func() bool {
+		return progressCountForCompose(t, ctx, conn, userB) == 0
 	})
 	waitForIntegration(t, "Rabbit deletion logs correlated", 10*time.Second, func() bool {
 		apiLogs := stack.logs(ctx, "api")
@@ -514,6 +539,36 @@ func (s *composeStack) stopAndCheckZero(ctx context.Context, service, containerI
 		return fmt.Errorf("%s exit code = %s, want 0", service, strings.TrimSpace(string(code)))
 	}
 	return nil
+}
+
+func (s *composeStack) consistentImageIDs(ctx context.Context) map[string]struct{} {
+	s.t.Helper()
+	ids := make(map[string]struct{})
+	for _, service := range []string{"migrate", "api", "worker"} {
+		inspectCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		id := strings.TrimSpace(s.mustRun(inspectCtx, "ps", "-aq", service))
+		cancel()
+		if id == "" {
+			s.t.Fatalf("%s container ID is empty", service)
+		}
+		inspectCtx, cancel = context.WithTimeout(ctx, 20*time.Second)
+		out, err := exec.CommandContext(inspectCtx, "docker", "inspect", "-f", "{{.Image}}", id).CombinedOutput()
+		cancel()
+		if err != nil {
+			s.t.Fatalf("inspect %s image: %v\n%s", service, err, out)
+		}
+		ids[strings.TrimSpace(string(out))] = struct{}{}
+	}
+	return ids
+}
+
+func progressCountForCompose(t *testing.T, ctx context.Context, conn *pgx.Conn, userID string) int {
+	t.Helper()
+	var count int
+	if err := conn.QueryRow(ctx, "SELECT count(*) FROM progress WHERE user_id = $1::uuid", userID).Scan(&count); err != nil {
+		t.Fatalf("count progress for %s: %v", userID, err)
+	}
+	return count
 }
 
 func addrPort(t *testing.T, addr string) string {

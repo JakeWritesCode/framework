@@ -18,6 +18,7 @@ const (
 	outcomeOK              = "ok"
 	outcomeError           = "error"
 	outcomeTerminalFailure = "terminal_failure"
+	outcomeInterrupted     = "interrupted"
 	outcomeCancelled       = "cancelled"
 	outcomeSnoozed         = "snoozed"
 	outcomePanic           = "panic"
@@ -111,12 +112,18 @@ func (m *metricsMiddleware) Work(
 	defer func() {
 		duration := time.Since(start)
 		if recovered := recover(); recovered != nil {
-			m.metrics.attempts.WithLabelValues(job.Kind, job.Queue, outcomePanic).Inc()
+			outcome := outcomePanic
+			errorClass := "panic"
+			if job.Attempt >= job.MaxAttempts {
+				outcome = outcomeTerminalFailure
+				errorClass = "panic_failed"
+			}
+			m.metrics.attempts.WithLabelValues(job.Kind, job.Queue, outcome).Inc()
 			m.metrics.duration.WithLabelValues(job.Kind, job.Queue).Observe(duration.Seconds())
-			m.logCompletion(job, outcomePanic, "panic", duration)
+			m.logCompletion(job, outcome, errorClass, duration)
 			panic(recovered)
 		}
-		outcome, errorClass := jobOutcome(err, job)
+		outcome, errorClass := jobOutcome(ctx, err, job)
 		m.metrics.attempts.WithLabelValues(job.Kind, job.Queue, outcome).Inc()
 		m.metrics.duration.WithLabelValues(job.Kind, job.Queue).Observe(duration.Seconds())
 		m.logCompletion(job, outcome, errorClass, duration)
@@ -124,7 +131,7 @@ func (m *metricsMiddleware) Work(
 	return doInner(ctx)
 }
 
-func jobOutcome(err error, job *rivertype.JobRow) (string, string) {
+func jobOutcome(ctx context.Context, err error, job *rivertype.JobRow) (string, string) {
 	var cancel *river.JobCancelError
 	var snooze *river.JobSnoozeError
 	switch {
@@ -134,6 +141,8 @@ func jobOutcome(err error, job *rivertype.JobRow) (string, string) {
 		return outcomeCancelled, "cancelled"
 	case errors.As(err, &snooze):
 		return outcomeSnoozed, "snoozed"
+	case errors.Is(ctx.Err(), context.Canceled):
+		return outcomeInterrupted, "interrupted"
 	case job.Attempt >= job.MaxAttempts:
 		return outcomeTerminalFailure, "job_failed"
 	default:

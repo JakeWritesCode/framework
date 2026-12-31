@@ -1,10 +1,12 @@
 package scaffold
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -226,6 +228,7 @@ func TestPlanAddUsersAllocatesNextMigrationNumbersAndSkipsHostFiles(t *testing.T
 		"internal/db/migrations/00006_outbox_transport_retries.sql",
 		"internal/db/migrations/00007_river.sql",
 		"internal/db/migrations/00008_user_exports.sql",
+		"internal/db/migrations/00009_user_export_failed.sql",
 	}
 	if len(migrations) != len(wantMigrations) {
 		t.Fatalf("migrations = %+v, want %d entries", migrations, len(wantMigrations))
@@ -288,7 +291,7 @@ func TestPlanAddUsersUsesFirstNumbersWhenProjectHasNoMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan add users: %v", err)
 	}
-	if len(migrations) != 7 || migrations[0].Target != "internal/db/migrations/00001_users.sql" {
+	if len(migrations) != 8 || migrations[0].Target != "internal/db/migrations/00001_users.sql" {
 		t.Fatalf("migrations = %+v, want starting at 00001_users.sql", migrations)
 	}
 	if err := applyMigrationPackage(root, "example.com/fresh", files, int64(len(migrations)), starterUsersRequiredTables); err != nil {
@@ -658,4 +661,66 @@ func snapshotProjectDirs(t *testing.T, root string) map[string]bool {
 		t.Fatalf("snapshot project directories: %v", err)
 	}
 	return dirs
+}
+
+func TestCandidateProxyPackagesTrackedManifestOnly(t *testing.T) {
+	repo := t.TempDir()
+	write := func(relative string, data []byte) {
+		t.Helper()
+		target := filepath.Join(repo, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatalf("create dir for %s: %v", relative, err)
+		}
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", relative, err)
+		}
+	}
+	write("go.mod", []byte("module example.com/you/framework\n\ngo 1.26.12\n"))
+	write("go.sum", []byte(""))
+	write("internal/scaffold/starter/.env.example", []byte("SAFE=1\n"))
+	write("internal/scaffold/starter/.env", []byte("LOCAL_SECRET=not-packaged\n"))
+	write("internal/scaffold/starter/NOT_IN_MANIFEST.txt", []byte("exclude\n"))
+	write("apptest/helper.go", []byte("package apptest\n"))
+	for _, args := range [][]string{
+		{"init"},
+		{
+			"add", "go.mod", "go.sum", "internal/scaffold/starter/.env.example",
+			"internal/scaffold/starter/NOT_IN_MANIFEST.txt", "apptest/helper.go",
+		},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	proxyDir := t.TempDir()
+	version := "v0.1.0-test.archive"
+	writeCandidateProxy(t, repo, proxyDir, version)
+	zipData, err := os.ReadFile(filepath.Join(proxyDir, filepath.FromSlash(FrameworkModule), "@v", version+".zip"))
+	if err != nil {
+		t.Fatalf("read candidate zip: %v", err)
+	}
+	reader, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
+	if err != nil {
+		t.Fatalf("open candidate zip: %v", err)
+	}
+	entries := make(map[string]bool)
+	prefix := FrameworkModule + "@" + version + "/"
+	for _, entry := range reader.File {
+		entries[strings.TrimPrefix(entry.Name, prefix)] = true
+	}
+	if !entries["internal/scaffold/starter/.env.example"] {
+		t.Fatalf("candidate zip missing .env.example: %v", entries)
+	}
+	for _, forbidden := range []string{
+		"internal/scaffold/starter/.env",
+		"internal/scaffold/starter/NOT_IN_MANIFEST.txt",
+	} {
+		if entries[forbidden] {
+			t.Fatalf("candidate zip unexpectedly contains %s", forbidden)
+		}
+	}
+	if !entries["apptest/helper.go"] || !entries["go.mod"] {
+		t.Fatalf("candidate zip missing tracked module inputs: %v", entries)
+	}
 }

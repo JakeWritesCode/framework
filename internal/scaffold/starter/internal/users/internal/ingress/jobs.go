@@ -3,11 +3,13 @@ package ingress
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"time"
 
 	"github.com/riverqueue/river"
 
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
+	userjobs "example.com/you/framework/internal/scaffold/starter/internal/users/internal/jobs"
 	"example.com/you/framework/jobs"
 )
 
@@ -15,23 +17,34 @@ const exportSweepInterval = time.Hour
 
 // ExportWorker builds one export snapshot from its opaque export ID.
 type ExportWorker struct {
-	river.WorkerDefaults[domain.ExportJobArgs]
+	river.WorkerDefaults[userjobs.ExportArgs]
 	users *domain.Service
 }
 
-// Work completes the queued export idempotently.
-func (w *ExportWorker) Work(ctx context.Context, job *river.Job[domain.ExportJobArgs]) error {
-	return w.users.CompleteExport(ctx, job.Args.ExportID)
+// Work completes the queued export idempotently and records terminal failure
+// when River has exhausted the final attempt.
+func (w *ExportWorker) Work(ctx context.Context, job *river.Job[userjobs.ExportArgs]) error {
+	err := w.users.CompleteExport(ctx, job.Args.ExportID)
+	if err != nil && job.Attempt >= job.MaxAttempts {
+		if failErr := w.users.FailExport(ctx, job.Args.ExportID); failErr != nil {
+			return errors.Join(err, failErr)
+		}
+	}
+	return err
 }
 
 // ExportSweepWorker removes every overdue export result.
 type ExportSweepWorker struct {
-	river.WorkerDefaults[domain.ExportSweepArgs]
+	river.WorkerDefaults[userjobs.ExportSweepArgs]
 	users *domain.Service
 }
 
-// Work deletes all expired exports so missed ticks and repeats are safe.
-func (w *ExportSweepWorker) Work(ctx context.Context, _ *river.Job[domain.ExportSweepArgs]) error {
+// Work reconciles discarded jobs and deletes all expired exports so missed
+// ticks and repeats are safe.
+func (w *ExportSweepWorker) Work(ctx context.Context, _ *river.Job[userjobs.ExportSweepArgs]) error {
+	if _, err := w.users.ReconcileFailedExports(ctx); err != nil {
+		return err
+	}
 	_, err := w.users.DeleteExpiredExports(ctx, time.Now().UTC())
 	return err
 }
@@ -48,14 +61,14 @@ func (h *HTTP) RegisterJobs(register jobs.Registrar) {
 			jobs.Worker(&ExportSweepWorker{users: h.users}),
 		},
 		Queues: map[string]river.QueueConfig{
-			domain.ExportQueue: {MaxWorkers: 2},
+			userjobs.Queue: {MaxWorkers: 2},
 		},
 		PeriodicJobs: []*river.PeriodicJob{
 			river.NewPeriodicJob(
 				river.PeriodicInterval(exportSweepInterval),
 				func() (river.JobArgs, *river.InsertOpts) {
-					return domain.ExportSweepArgs{CorrelationID: rand.Text()},
-						&river.InsertOpts{Queue: domain.ExportQueue}
+					return userjobs.ExportSweepArgs{CorrelationID: rand.Text()},
+						&river.InsertOpts{Queue: userjobs.Queue}
 				},
 				&river.PeriodicJobOpts{ID: "users.export_sweep", RunOnStart: true},
 			),

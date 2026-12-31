@@ -185,7 +185,7 @@ components:
           description: Opaque export identifier scoped to the authenticated user.
         status:
           type: string
-          enum: [pending, ready]
+          enum: [pending, ready, failed]
         profile:
           $ref: '#/components/schemas/Profile'
     UpdateProfile:

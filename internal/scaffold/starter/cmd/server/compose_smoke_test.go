@@ -127,6 +127,7 @@ func TestComposeStackSmoke(t *testing.T) {
 		commandArgs = append(commandArgs, args...)
 		command := exec.CommandContext(ctx, "docker", commandArgs...)
 		command.Dir = root
+		command.Env = composeSmokeEnv()
 		out, err := command.CombinedOutput()
 		return string(out), err
 	}
@@ -137,6 +138,7 @@ func TestComposeStackSmoke(t *testing.T) {
 			"-f", "compose.yaml", "-f", overridePath, "--env-file", ".env",
 			"down", "-v", "--remove-orphans")
 		command.Dir = root
+		command.Env = composeSmokeEnv()
 		_ = command.Run()
 	})
 	if out, err := compose("up", "-d", "--build", "--wait"); err != nil {
@@ -163,6 +165,19 @@ func TestComposeStackSmoke(t *testing.T) {
 	if out, err := compose("exec", "-T", "worker", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9091/readyz"); err != nil {
 		t.Fatalf("worker not ready in Compose smoke test: %v\n%s", err, out)
 	}
+}
+
+func composeSmokeEnv() []string {
+	env := os.Environ()
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "COMPOSE_") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 func smokeSuffix() string {

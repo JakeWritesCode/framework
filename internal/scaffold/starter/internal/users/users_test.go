@@ -2807,7 +2807,7 @@ func TestExportRequestPendingAndWorkerCompletion(t *testing.T) {
 		).Scan(&status); err != nil {
 			t.Fatalf("read pending export row: %v", err)
 		}
-		if status != domain.ExportStatusPending {
+		if status != string(domain.ExportStatusPending) {
 			t.Fatalf("stored export status = %q, want pending", status)
 		}
 		var argsJSON string
@@ -2999,7 +2999,7 @@ func TestExportDeletionWhileQueuedAndExpiryCleanup(t *testing.T) {
 					"SELECT status FROM user_exports WHERE id = $1::uuid",
 					id,
 				).Scan(&status)
-				return err == nil && status == domain.ExportStatusReady
+				return err == nil && status == string(domain.ExportStatusReady)
 			})
 		}
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -3039,6 +3039,123 @@ func TestExportDeletionWhileQueuedAndExpiryCleanup(t *testing.T) {
 		}
 		if remaining != 0 {
 			t.Fatalf("remaining exports after cleanup = %d, want 0", remaining)
+		}
+	})
+}
+
+func TestExportTerminalFailureReconcileAndExpiryGuard(t *testing.T) {
+	withUsers(t, func(f *fixture) {
+		other := identity.Actor{UserID: "22222222-2222-4222-8222-222222222222"}
+		f.SeedProfile(t, f.actor, "Ada Lovelace")
+		f.SeedProfile(t, other, "Grace Hopper")
+		writeToken := f.apiWriteToken(t, f.actor.UserID, identity.APIScopeProfileWrite)
+		readToken := f.apiToken(t, f.actor.UserID, identity.APIScopeProfileRead)
+		otherReadToken := f.apiToken(t, other.UserID, identity.APIScopeProfileRead)
+
+		resp, body := exportRequest(t, f, http.MethodPost, "/v1/users/me/exports", writeToken, "failed-export-1")
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("POST export status = %d: %s", resp.StatusCode, body)
+		}
+		var failedRequest api.Export
+		if err := json.Unmarshal(body, &failedRequest); err != nil {
+			t.Fatalf("decode failed export request: %v", err)
+		}
+		f.Exec(t, "UPDATE river_job SET state = 'discarded', finalized_at = now() WHERE kind = 'users.export' AND args->>'export_id' = '"+failedRequest.Id+"'")
+		reconciled, err := f.service.ReconcileFailedExports(context.Background())
+		if err != nil {
+			t.Fatalf("reconcile failed exports: %v", err)
+		}
+		if reconciled != 1 {
+			t.Fatalf("reconciled failed exports = %d, want 1", reconciled)
+		}
+		againReconciled, err := f.service.ReconcileFailedExports(context.Background())
+		if err != nil {
+			t.Fatalf("repeat reconcile failed exports: %v", err)
+		}
+		if againReconciled != 0 {
+			t.Fatalf("repeat reconciled failed exports = %d, want 0", againReconciled)
+		}
+		getResp, getBody := exportRequest(t, f, http.MethodGet, "/v1/users/me/exports/"+failedRequest.Id, readToken, "")
+		if getResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET failed export status = %d: %s", getResp.StatusCode, getBody)
+		}
+		var failed api.Export
+		if err := json.Unmarshal(getBody, &failed); err != nil {
+			t.Fatalf("decode failed export: %v", err)
+		}
+		if failed.Status != api.Failed || failed.Profile != nil {
+			t.Fatalf("failed export = %+v, want failed without profile", failed)
+		}
+		otherResp, otherBody := exportRequest(t, f, http.MethodGet, "/v1/users/me/exports/"+failedRequest.Id, otherReadToken, "")
+		if otherResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("other user GET failed export = %d: %s", otherResp.StatusCode, otherBody)
+		}
+
+		// A worker resuming after expiry must not copy profile data or overwrite
+		// the row, and repeated delivery plus cleanup stay safe.
+		resp, body = exportRequest(t, f, http.MethodPost, "/v1/users/me/exports", writeToken, "expired-export-1")
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("POST expired export status = %d: %s", resp.StatusCode, body)
+		}
+		var expiredRequest api.Export
+		if err := json.Unmarshal(body, &expiredRequest); err != nil {
+			t.Fatalf("decode expired export request: %v", err)
+		}
+		f.Exec(t, "UPDATE user_exports SET expires_at = now() - interval '1 hour' WHERE id = '"+expiredRequest.Id+"'")
+		if err := f.service.CompleteExport(context.Background(), expiredRequest.Id); err != nil {
+			t.Fatalf("complete expired export: %v", err)
+		}
+		if err := f.service.CompleteExport(context.Background(), expiredRequest.Id); err != nil {
+			t.Fatalf("repeat complete expired export: %v", err)
+		}
+		var status string
+		var displayName *string
+		if err := f.pool.QueryRow(
+			context.Background(),
+			"SELECT status::text, display_name FROM user_exports WHERE id = $1::uuid",
+			expiredRequest.Id,
+		).Scan(&status, &displayName); err != nil {
+			t.Fatalf("read expired export row: %v", err)
+		}
+		if status != string(domain.ExportStatusPending) || displayName != nil {
+			t.Fatalf("expired export mutated: status=%q display_name=%v", status, displayName)
+		}
+		expiredGet, expiredBody := exportRequest(t, f, http.MethodGet, "/v1/users/me/exports/"+expiredRequest.Id, readToken, "")
+		if expiredGet.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET expired export status = %d: %s", expiredGet.StatusCode, expiredBody)
+		}
+		deleted, err := f.service.DeleteExpiredExports(context.Background(), time.Now().UTC())
+		if err != nil {
+			t.Fatalf("delete expired export: %v", err)
+		}
+		if deleted != 1 {
+			t.Fatalf("deleted expired exports = %d, want 1", deleted)
+		}
+
+		// Ready results are never downgraded by a late failure.
+		resp, body = exportRequest(t, f, http.MethodPost, "/v1/users/me/exports", writeToken, "ready-export-1")
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("POST ready export status = %d: %s", resp.StatusCode, body)
+		}
+		var readyRequest api.Export
+		if err := json.Unmarshal(body, &readyRequest); err != nil {
+			t.Fatalf("decode ready export request: %v", err)
+		}
+		if err := f.service.CompleteExport(context.Background(), readyRequest.Id); err != nil {
+			t.Fatalf("complete ready export: %v", err)
+		}
+		if err := f.service.FailExport(context.Background(), readyRequest.Id); err != nil {
+			t.Fatalf("late fail ready export: %v", err)
+		}
+		if err := f.pool.QueryRow(
+			context.Background(),
+			"SELECT status::text, display_name FROM user_exports WHERE id = $1::uuid",
+			readyRequest.Id,
+		).Scan(&status, &displayName); err != nil {
+			t.Fatalf("read ready export row: %v", err)
+		}
+		if status != string(domain.ExportStatusReady) || displayName == nil || *displayName != "Ada Lovelace" {
+			t.Fatalf("late failure changed ready export: status=%q display_name=%v", status, displayName)
 		}
 	})
 }

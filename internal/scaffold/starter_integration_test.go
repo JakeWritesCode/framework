@@ -181,6 +181,104 @@ func TestGeneratedProjectFromLocalProxy(t *testing.T) {
 	runStartAppScenario(t, ctx, projectDir, proxyChain, adminDSN, testURL.String(), baseEnv)
 }
 
+func TestGeneratedProjectWorkflowChecks(t *testing.T) {
+	if os.Getenv("FRAMEWORK_TEST_STARTER") != "1" {
+		t.Skip("FRAMEWORK_TEST_STARTER is not set; run make test-starter")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	defer cancel()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repository root: %v", err)
+	}
+	proxyDir := t.TempDir()
+	candidateVersion := "v0.1.0-test." + randomSuffix(t)
+	writeCandidateProxy(t, repoRoot, proxyDir, candidateVersion)
+	modCacheOut, err := exec.CommandContext(ctx, "go", "env", "GOMODCACHE").CombinedOutput()
+	if err != nil {
+		t.Fatalf("go env GOMODCACHE: %v: %s", err, modCacheOut)
+	}
+	modCache := strings.TrimSpace(string(modCacheOut))
+	cacheProxy := filepath.Join(modCache, "cache", "download")
+	proxyChain := "file://" + filepath.ToSlash(proxyDir) +
+		",file://" + filepath.ToSlash(cacheProxy) + ",off"
+	baseEnv := commandEnv(map[string]string{
+		"GOWORK":    "off",
+		"GOPROXY":   proxyChain,
+		"GOSUMDB":   "off",
+		"GOFLAGS":   "",
+		"GONOSUMDB": "*",
+	})
+	projectDir, err := os.MkdirTemp("", "framework-workflow-project-")
+	if err != nil {
+		t.Fatalf("create workflow project directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(projectDir) })
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "mod", "init", "example.com/workflow")
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "get", "-tool", FrameworkModule+"/cmd/framework@"+candidateVersion)
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "init", "--with", "users")
+	runTestCommand(t, ctx, projectDir, baseEnv, "go", "tool", "framework", "startapp", "invoices")
+
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "check-ci")
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "check")
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "test-postgres")
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "test-rabbit")
+
+	// The Compose target stages its build in a disposable directory and leaves
+	// developer files, including a pre-existing vendor tree, untouched.
+	envPath := filepath.Join(projectDir, ".env")
+	envSentinel := []byte("DEVELOPER_SECRET=leave-me-alone\n")
+	if err := os.WriteFile(envPath, envSentinel, 0o600); err != nil {
+		t.Fatalf("write sentinel .env: %v", err)
+	}
+	vendorPath := filepath.Join(projectDir, "vendor")
+	if err := os.MkdirAll(vendorPath, 0o755); err != nil {
+		t.Fatalf("create sentinel vendor dir: %v", err)
+	}
+	vendorSentinel := filepath.Join(vendorPath, "keep.txt")
+	if err := os.WriteFile(vendorSentinel, []byte("keep-vendor\n"), 0o644); err != nil {
+		t.Fatalf("write sentinel vendor file: %v", err)
+	}
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "test-compose")
+	if got, err := os.ReadFile(envPath); err != nil || !bytes.Equal(got, envSentinel) {
+		t.Fatalf("test-compose changed sentinel .env: err=%v content=%q", err, got)
+	}
+	if info, err := os.Stat(envPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("test-compose changed .env permissions: %v %v", info, err)
+	}
+	if got, err := os.ReadFile(vendorSentinel); err != nil || string(got) != "keep-vendor\n" {
+		t.Fatalf("test-compose changed sentinel vendor: err=%v content=%q", err, got)
+	}
+	if err := os.Remove(envPath); err != nil {
+		t.Fatalf("remove sentinel .env: %v", err)
+	}
+	if err := os.RemoveAll(vendorPath); err != nil {
+		t.Fatalf("remove sentinel vendor: %v", err)
+	}
+
+	// A changed app contract must fail CI until bindings are regenerated.
+	invoicesSpecPath := filepath.Join(projectDir, "internal", "invoices", "openapi.yaml")
+	invoicesSpec, err := os.ReadFile(invoicesSpecPath)
+	if err != nil {
+		t.Fatalf("read invoices OpenAPI contract: %v", err)
+	}
+	driftedSpec := bytes.Replace(invoicesSpec, []byte("title: App API"), []byte("title: App API Drift"), 1)
+	if bytes.Equal(driftedSpec, invoicesSpec) {
+		t.Fatal("invoices OpenAPI contract did not contain expected title")
+	}
+	if err := os.WriteFile(invoicesSpecPath, driftedSpec, 0o644); err != nil {
+		t.Fatalf("write drifted invoices contract: %v", err)
+	}
+	driftOutput, err := runTestCommandOutputErr(t, ctx, projectDir, baseEnv, "make", "check-generated")
+	if err == nil {
+		t.Fatalf("check-generated passed with stale invoices bindings:\n%s", driftOutput)
+	}
+	if err := os.WriteFile(invoicesSpecPath, invoicesSpec, 0o644); err != nil {
+		t.Fatalf("restore invoices contract: %v", err)
+	}
+	runTestCommand(t, ctx, projectDir, baseEnv, "make", "check-generated")
+}
+
 func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
 	t.Helper()
 	forbidden := []string{
@@ -248,6 +346,7 @@ func assertGeneratedProject(t *testing.T, projectDir, repoRoot string) {
 		"internal/db/migrations/00004_progress.sql",
 		"internal/db/migrations/00006_river.sql",
 		"internal/db/migrations/00007_user_exports.sql",
+		"internal/db/migrations/00008_user_export_failed.sql",
 		"compose.yaml",
 		"compose.test.yaml",
 		"Makefile",
@@ -284,8 +383,8 @@ func assertMigratedSchema(t *testing.T, ctx context.Context, dsn string) {
 	if err := conn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
 		t.Fatalf("read goose version: %v", err)
 	}
-	if version < 7 {
-		t.Fatalf("goose version = %d, want at least 7", version)
+	if version < 8 {
+		t.Fatalf("goose version = %d, want at least 8", version)
 	}
 	for _, table := range []string{"profiles", "identity_bindings", "sessions", "outbox_events", "progress", "river_job", "river_queue", "user_exports"} {
 		var exists bool
@@ -304,38 +403,7 @@ func writeCandidateProxy(t *testing.T, repoRoot, proxyDir, version string) {
 	if err := os.MkdirAll(moduleDir, 0o755); err != nil {
 		t.Fatalf("create proxy module directory: %v", err)
 	}
-	files := []string{"go.mod", "go.sum"}
-	for _, dir := range []string{"apptest", "cmd", "identity", "internal", "jobs", "outbox", "postgres", "problem", "rabbit", "telemetry"} {
-		base := filepath.Join(repoRoot, dir)
-		if err := filepath.WalkDir(base, func(path string, entry os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if entry.IsDir() {
-				switch entry.Name() {
-				case ".git", ".idea":
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			info, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() {
-				return nil
-			}
-			relative, err := filepath.Rel(repoRoot, path)
-			if err != nil {
-				return err
-			}
-			files = append(files, filepath.ToSlash(relative))
-			return nil
-		}); err != nil {
-			t.Fatalf("collect candidate module files from %s: %v", dir, err)
-		}
-	}
-	sort.Strings(files)
+	files := candidateProxyFiles(t, repoRoot)
 	zipPath := filepath.Join(moduleDir, version+".zip")
 	zipFile, err := os.Create(zipPath)
 	if err != nil {
@@ -380,9 +448,64 @@ func writeCandidateProxy(t *testing.T, repoRoot, proxyDir, version string) {
 	}
 }
 
+func candidateProxyFiles(t *testing.T, repoRoot string) []string {
+	t.Helper()
+	cmd := exec.Command("git", "-C", repoRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("list tracked candidate files: %v\n%s", err, out)
+	}
+	topLevel := map[string]bool{
+		"apptest": true, "cmd": true, "identity": true, "internal": true,
+		"jobs": true, "outbox": true, "postgres": true, "problem": true,
+		"rabbit": true, "telemetry": true,
+	}
+	starterManifestSet := make(map[string]bool, len(starterManifest))
+	for _, entry := range starterManifest {
+		starterManifestSet[strings.TrimPrefix(entry, "starter/")] = true
+	}
+	const starterPrefix = "internal/scaffold/starter/"
+	var files []string
+	for _, relative := range strings.Split(string(out), "\x00") {
+		if relative == "" {
+			continue
+		}
+		if relative != "go.mod" && relative != "go.sum" {
+			root, _, _ := strings.Cut(relative, "/")
+			if !topLevel[root] {
+				continue
+			}
+		}
+		if strings.HasPrefix(relative, starterPrefix) {
+			starterPath := strings.TrimPrefix(relative, starterPrefix)
+			if !starterManifestSet[starterPath] {
+				continue
+			}
+		}
+		if filepath.Base(relative) == ".env" {
+			continue
+		}
+		files = append(files, relative)
+	}
+	sort.Strings(files)
+	return files
+}
+
+func configureCommandCancellation(command *exec.Cmd) {
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.Cancel = func() error {
+		if command.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-command.Process.Pid, syscall.SIGTERM)
+	}
+	command.WaitDelay = 10 * time.Second
+}
+
 func runTestCommand(t *testing.T, ctx context.Context, dir string, env []string, name string, args ...string) {
 	t.Helper()
 	command := exec.CommandContext(ctx, name, args...)
+	configureCommandCancellation(command)
 	command.Dir = dir
 	command.Env = env
 	out, err := command.CombinedOutput()
@@ -559,7 +682,7 @@ func TestAddUsersToExistingModulePreservesDataAndConflicts(t *testing.T) {
 			t.Errorf("added file %s content mismatch", relative)
 		}
 	}
-	for _, migrationName := range []string{"00002_users.sql", "00003_sessions.sql", "00004_outbox.sql", "00005_progress.sql", "00006_outbox_transport_retries.sql", "00007_river.sql", "00008_user_exports.sql"} {
+	for _, migrationName := range []string{"00002_users.sql", "00003_sessions.sql", "00004_outbox.sql", "00005_progress.sql", "00006_outbox_transport_retries.sql", "00007_river.sql", "00008_user_exports.sql", "00009_user_export_failed.sql"} {
 		path := filepath.Join(migrationsDir, migrationName)
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("allocated migration %s missing: %v", migrationName, err)
@@ -633,8 +756,8 @@ func main() {
 	if err := pool.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 8 {
-		t.Fatalf("schema version after add users migration = %d, want 8", version)
+	if version != 9 {
+		t.Fatalf("schema version after add users migration = %d, want 9", version)
 	}
 	assertMigratedSchema(t, ctx, testURL.String())
 
@@ -737,6 +860,7 @@ func runTestCommandOutput(t *testing.T, ctx context.Context, dir string, env []s
 func runTestCommandOutputErr(t *testing.T, ctx context.Context, dir string, env []string, name string, args ...string) (string, error) {
 	t.Helper()
 	command := exec.CommandContext(ctx, name, args...)
+	configureCommandCancellation(command)
 	command.Dir = dir
 	command.Env = env
 	out, err := command.CombinedOutput()
@@ -827,7 +951,7 @@ func runStartAppScenario(
 		`return nil, fmt.Errorf("create invoices app: %w", err)`,
 		"invoicesApp.Routes(router)",
 		"invoicesApp.RegisterTools(mcpServer)",
-		"internal/db/migrations/00008_invoices.sql",
+		"internal/db/migrations/00009_invoices.sql",
 	} {
 		if !strings.Contains(startOutput, want) {
 			t.Errorf("startapp output missing %q:\n%s", want, startOutput)
@@ -845,7 +969,7 @@ func runStartAppScenario(
 		"internal/invoices/openapi.yaml",
 		"internal/invoices/events/events.go",
 		"internal/invoices/invoices_test.go",
-		"internal/db/migrations/00008_invoices.sql",
+		"internal/db/migrations/00009_invoices.sql",
 	} {
 		if _, err := os.Stat(filepath.Join(projectDir, filepath.FromSlash(required))); err != nil {
 			t.Errorf("startapp did not create %s: %v", required, err)
@@ -882,7 +1006,7 @@ func runStartAppScenario(
 		t.Fatal("regenerating blank app OpenAPI bindings changed api.gen.go")
 	}
 
-	migrationPath := filepath.Join(projectDir, "internal", "db", "migrations", "00008_invoices.sql")
+	migrationPath := filepath.Join(projectDir, "internal", "db", "migrations", "00009_invoices.sql")
 	filledMigration := `-- +goose Up
 CREATE TABLE invoices (
     id text PRIMARY KEY,
@@ -1220,8 +1344,8 @@ func TestInvoiceHTTPAndMCPReturnSameRow(t *testing.T) {
 	if err := migrationConn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&schemaVersion); err != nil {
 		t.Fatalf("read schema version after startapp migration: %v", err)
 	}
-	if schemaVersion != 8 {
-		t.Fatalf("schema version after invoices migration = %d, want 8", schemaVersion)
+	if schemaVersion != 9 {
+		t.Fatalf("schema version after invoices migration = %d, want 9", schemaVersion)
 	}
 
 	runTestCommand(t, ctx, projectDir, testEnv, "go", "test", "-race", "-count=1", "./...")
@@ -1229,36 +1353,6 @@ func TestInvoiceHTTPAndMCPReturnSameRow(t *testing.T) {
 	if !strings.Contains(invoiceTestOutput, "ok") {
 		t.Fatalf("invoice HTTP/MCP test did not pass:\n%s", invoiceTestOutput)
 	}
-
-	// The generated project carries its own workflow, Makefile and disposable
-	// test definitions. Run them from the generated module without a checkout.
-	runTestCommand(t, ctx, projectDir, baseEnv, "make", "check-ci")
-	runTestCommand(t, ctx, projectDir, baseEnv, "make", "check")
-	runTestCommand(t, ctx, projectDir, baseEnv, "make", "test-postgres")
-	runTestCommand(t, ctx, projectDir, baseEnv, "make", "test-rabbit")
-	runTestCommand(t, ctx, projectDir, baseEnv, "make", "test-compose")
-
-	// A changed app contract must fail CI until bindings are regenerated.
-	invoicesSpecPath := filepath.Join(projectDir, "internal", "invoices", "openapi.yaml")
-	invoicesSpec, err := os.ReadFile(invoicesSpecPath)
-	if err != nil {
-		t.Fatalf("read invoices OpenAPI contract: %v", err)
-	}
-	driftedSpec := bytes.Replace(invoicesSpec, []byte("title: App API"), []byte("title: App API Drift"), 1)
-	if bytes.Equal(driftedSpec, invoicesSpec) {
-		t.Fatal("invoices OpenAPI contract did not contain expected title")
-	}
-	if err := os.WriteFile(invoicesSpecPath, driftedSpec, 0o644); err != nil {
-		t.Fatalf("write drifted invoices contract: %v", err)
-	}
-	driftOutput, err := runTestCommandOutputErr(t, ctx, projectDir, baseEnv, "make", "check-generated")
-	if err == nil {
-		t.Fatalf("check-generated passed with stale invoices bindings:\n%s", driftOutput)
-	}
-	if err := os.WriteFile(invoicesSpecPath, invoicesSpec, 0o644); err != nil {
-		t.Fatalf("restore invoices contract: %v", err)
-	}
-	runTestCommand(t, ctx, projectDir, baseEnv, "make", "check-generated")
 
 	// A custom workflow survives a later startapp byte for byte.
 	customWorkflow := []byte("# custom project workflow\nname: Custom\non: workflow_dispatch\npermissions:\n  contents: read\njobs:\n  noop:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo custom\n")
@@ -1435,7 +1529,7 @@ func TestMigrationReadinessAndMigrationPackageContract(t *testing.T) {
 		t.Fatalf("orders readiness after migrate = %q", output)
 	}
 
-	// Adding users after an existing version 6 derives version 13 and all
+	// Adding users after an existing version 6 derives version 14 and all
 	// users table requirements.
 	existingDir, err := os.MkdirTemp("", "framework-existing6-")
 	if err != nil {
@@ -1465,7 +1559,7 @@ DROP TABLE legacy_notes;
 		t.Fatalf("read existing6 migration helper: %v", err)
 	}
 	for _, want := range []string{
-		"const RequiredVersion int64 = 13",
+		"const RequiredVersion int64 = 14",
 		"to_regclass('profiles') IS NOT NULL",
 		"to_regclass('identity_bindings') IS NOT NULL",
 		"to_regclass('sessions') IS NOT NULL",
@@ -1480,6 +1574,7 @@ DROP TABLE legacy_notes;
 		"00007_users.sql", "00008_sessions.sql", "00009_outbox.sql",
 		"00010_progress.sql", "00011_outbox_transport_retries.sql", "00012_river.sql",
 		"00013_user_exports.sql",
+		"00014_user_export_failed.sql",
 	} {
 		if _, err := os.Stat(filepath.Join(existingMigrations, migrationName)); err != nil {
 			t.Errorf("existing6 missing allocated migration %s: %v", migrationName, err)
@@ -1502,8 +1597,8 @@ DROP TABLE legacy_notes;
 	if err := conn.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
 		t.Fatalf("read existing6 schema version: %v", err)
 	}
-	if version != 13 {
-		t.Fatalf("existing6 schema version = %d, want 13", version)
+	if version != 14 {
+		t.Fatalf("existing6 schema version = %d, want 14", version)
 	}
 	var legacyExists bool
 	if err := conn.QueryRow(ctx, "SELECT to_regclass('legacy_notes') IS NOT NULL").Scan(&legacyExists); err != nil {

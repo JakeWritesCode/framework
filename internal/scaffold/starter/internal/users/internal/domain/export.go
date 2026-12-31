@@ -7,18 +7,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/riverqueue/river"
-
 	"example.com/you/framework/identity"
 )
 
+// ExportStatus is the closed set of export lifecycle states.
+type ExportStatus string
+
 const (
-	// ExportQueue is the River queue used by users background jobs.
-	ExportQueue = "users"
 	// ExportStatusPending means a requested export has not been built yet.
-	ExportStatusPending = "pending"
+	ExportStatusPending ExportStatus = "pending"
 	// ExportStatusReady means the profile snapshot is stored and readable.
-	ExportStatusReady = "ready"
+	ExportStatusReady ExportStatus = "ready"
+	// ExportStatusFailed means the export job was permanently discarded.
+	ExportStatusFailed ExportStatus = "failed"
 )
 
 var (
@@ -31,39 +32,11 @@ var (
 // Export is a small asynchronous snapshot of a user's own profile fields.
 type Export struct {
 	ID          string
-	Status      string
+	Status      ExportStatus
 	Profile     *Profile
 	RequestedAt time.Time
 	CompletedAt *time.Time
 	ExpiresAt   time.Time
-}
-
-// ExportJobArgs asks the worker to build one export. It carries only the
-// opaque export ID and the caller's correlation ID.
-type ExportJobArgs struct {
-	ExportID      string `json:"export_id"`
-	CorrelationID string `json:"correlation_id"`
-}
-
-// Kind identifies the user export job handler.
-func (ExportJobArgs) Kind() string { return "users.export" }
-
-// InsertOpts bounds retries and routes export jobs to the users queue.
-func (ExportJobArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{Queue: ExportQueue, MaxAttempts: 3}
-}
-
-// ExportSweepArgs asks the worker to remove expired exports.
-type ExportSweepArgs struct {
-	CorrelationID string `json:"correlation_id"`
-}
-
-// Kind identifies the expired export sweep job handler.
-func (ExportSweepArgs) Kind() string { return "users.export_sweep" }
-
-// InsertOpts routes sweep jobs to the users queue.
-func (ExportSweepArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{Queue: ExportQueue, MaxAttempts: 2}
 }
 
 // ExportRepository persists export requests and results.
@@ -71,6 +44,8 @@ type ExportRepository interface {
 	CreateExport(ctx context.Context, userID string, correlationID string) (Export, error)
 	Export(ctx context.Context, userID string, exportID string) (Export, error)
 	CompleteExport(ctx context.Context, exportID string) error
+	FailExport(ctx context.Context, exportID string) error
+	ReconcileFailedExports(ctx context.Context) (int64, error)
 	DeleteExpiredExports(ctx context.Context, now time.Time) (int64, error)
 }
 
@@ -120,6 +95,28 @@ func (s *Service) CompleteExport(ctx context.Context, exportID string) error {
 		return fmt.Errorf("users: complete export: %w", err)
 	}
 	return nil
+}
+
+// FailExport marks a pending export terminally failed without overwriting a
+// ready or deleted result.
+func (s *Service) FailExport(ctx context.Context, exportID string) error {
+	if strings.TrimSpace(exportID) == "" {
+		return fmt.Errorf("users: fail export: %w", ErrExportNotFound)
+	}
+	if err := s.exports.FailExport(ctx, exportID); err != nil {
+		return fmt.Errorf("users: fail export: %w", err)
+	}
+	return nil
+}
+
+// ReconcileFailedExports marks pending rows whose River job was discarded or
+// cancelled after a missed worker update.
+func (s *Service) ReconcileFailedExports(ctx context.Context) (int64, error) {
+	count, err := s.exports.ReconcileFailedExports(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("users: reconcile failed exports: %w", err)
+	}
+	return count, nil
 }
 
 // DeleteExpiredExports removes every overdue export, making repeated runs safe.

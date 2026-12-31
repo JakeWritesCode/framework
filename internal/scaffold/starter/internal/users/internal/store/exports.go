@@ -13,6 +13,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 
 	"example.com/you/framework/internal/scaffold/starter/internal/users/internal/domain"
+	userjobs "example.com/you/framework/internal/scaffold/starter/internal/users/internal/jobs"
 )
 
 const exportRetention = 24 * time.Hour
@@ -59,7 +60,7 @@ func (s *Store) CreateExport(ctx context.Context, userID string, correlationID s
 			}
 			return fmt.Errorf("insert export: %w", err)
 		}
-		if _, err := s.jobs.InsertTx(ctx, tx, domain.ExportJobArgs{
+		if _, err := s.jobs.InsertTx(ctx, tx, userjobs.ExportArgs{
 			ExportID:      export.ID,
 			CorrelationID: strings.TrimSpace(correlationID),
 		}, nil); err != nil {
@@ -76,6 +77,7 @@ func (s *Store) CreateExport(ctx context.Context, userID string, correlationID s
 // Export reads one unexpired export owned by userID.
 func (s *Store) Export(ctx context.Context, userID string, exportID string) (domain.Export, error) {
 	var export domain.Export
+	var status string
 	var displayName string
 	err := s.pool.QueryRow(
 		ctx,
@@ -88,12 +90,13 @@ func (s *Store) Export(ctx context.Context, userID string, exportID string) (dom
 		userID,
 	).Scan(
 		&export.ID,
-		&export.Status,
+		&status,
 		&displayName,
 		&export.RequestedAt,
 		&export.CompletedAt,
 		&export.ExpiresAt,
 	)
+	export.Status = domain.ExportStatus(status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Export{}, domain.ErrExportNotFound
 	}
@@ -110,18 +113,20 @@ func (s *Store) Export(ctx context.Context, userID string, exportID string) (dom
 	return export, nil
 }
 
-// CompleteExport builds one export idempotently. Missing exports are ignored.
+// CompleteExport builds one export idempotently. Missing or expired exports
+// are already satisfied and never copy profile data.
 func (s *Store) CompleteExport(ctx context.Context, exportID string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var userID, status string
+		var expired bool
 		err := tx.QueryRow(
 			ctx,
-			`SELECT user_id::text, status::text
+			`SELECT user_id::text, status::text, expires_at <= now()
 			 FROM user_exports
 			 WHERE id = $1::uuid
 			 FOR UPDATE`,
 			exportID,
-		).Scan(&userID, &status)
+		).Scan(&userID, &status, &expired)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -132,7 +137,7 @@ func (s *Store) CompleteExport(ctx context.Context, exportID string) error {
 			}
 			return fmt.Errorf("lock export: %w", err)
 		}
-		if status == domain.ExportStatusReady {
+		if status == string(domain.ExportStatusReady) || expired {
 			return nil
 		}
 		var displayName string
@@ -150,19 +155,65 @@ func (s *Store) CompleteExport(ctx context.Context, exportID string) error {
 		if err != nil {
 			return fmt.Errorf("read export profile: %w", err)
 		}
-		if _, err := tx.Exec(
+		result, err := tx.Exec(
 			ctx,
 			`UPDATE user_exports
 			 SET status = $2::user_export_status, display_name = $3, completed_at = now()
-			 WHERE id = $1::uuid`,
+			 WHERE id = $1::uuid
+			   AND status = 'pending'
+			   AND expires_at > now()`,
 			exportID,
-			domain.ExportStatusReady,
+			string(domain.ExportStatusReady),
 			displayName,
-		); err != nil {
+		)
+		if err != nil {
 			return fmt.Errorf("complete export: %w", err)
+		}
+		if result.RowsAffected() == 0 {
+			return nil
 		}
 		return nil
 	})
+}
+
+// FailExport marks one pending unexpired export failed idempotently.
+func (s *Store) FailExport(ctx context.Context, exportID string) error {
+	tag, err := s.pool.Exec(
+		ctx,
+		`UPDATE user_exports
+		 SET status = 'failed', completed_at = now()
+		 WHERE id = $1::uuid
+		   AND status = 'pending'
+		   AND expires_at > now()`,
+		exportID,
+	)
+	if err != nil {
+		return fmt.Errorf("fail export: %w", err)
+	}
+	_ = tag
+	return nil
+}
+
+// ReconcileFailedExports marks pending exports whose River job reached a
+// terminal discarded/cancelled state before the worker could record failure.
+func (s *Store) ReconcileFailedExports(ctx context.Context) (int64, error) {
+	tag, err := s.pool.Exec(
+		ctx,
+		`UPDATE user_exports e
+		 SET status = 'failed', completed_at = now()
+		 WHERE e.status = 'pending'
+		   AND e.expires_at > now()
+		   AND EXISTS (
+		     SELECT 1 FROM river_job j
+		     WHERE j.kind = 'users.export'
+		       AND j.args->>'export_id' = e.id::text
+		       AND j.state IN ('discarded', 'cancelled')
+		   )`,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("reconcile failed exports: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // DeleteExpiredExports removes every overdue export row.

@@ -15,6 +15,7 @@ import (
 	"example.com/you/framework/apptest"
 	"example.com/you/framework/internal/scaffold/starter/internal/config"
 	"example.com/you/framework/internal/scaffold/starter/internal/db/migrations"
+	"example.com/you/framework/internal/scaffold/starter/internal/users"
 	"example.com/you/framework/jobs"
 	"example.com/you/framework/telemetry"
 )
@@ -594,4 +595,310 @@ func riverJobState(t *testing.T, pool *pgxpool.Pool, id int64) string {
 		return ""
 	}
 	return state
+}
+
+type secretErrorArgs struct {
+	CorrelationID string `json:"correlation_id"`
+}
+
+func (secretErrorArgs) Kind() string { return "g16_secret_error" }
+func (secretErrorArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: g16Queue, MaxAttempts: 1}
+}
+
+type secretErrorWorker struct {
+	river.WorkerDefaults[secretErrorArgs]
+}
+
+func (secretErrorWorker) Work(context.Context, *river.Job[secretErrorArgs]) error {
+	return errors.New("synthetic-private-value returned")
+}
+
+type secretPanicArgs struct {
+	CorrelationID string `json:"correlation_id"`
+}
+
+func (secretPanicArgs) Kind() string { return "g16_secret_panic" }
+func (secretPanicArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: g16Queue, MaxAttempts: 1}
+}
+
+type secretPanicWorker struct {
+	river.WorkerDefaults[secretPanicArgs]
+}
+
+func (secretPanicWorker) Work(context.Context, *river.Job[secretPanicArgs]) error {
+	panic("synthetic-private-value panic")
+}
+
+type interruptArgs struct {
+	CorrelationID string `json:"correlation_id"`
+}
+
+func (interruptArgs) Kind() string { return "g16_interrupt" }
+func (interruptArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: g16Queue, MaxAttempts: 1}
+}
+
+type interruptWorker struct {
+	river.WorkerDefaults[interruptArgs]
+	attempts *atomic.Int32
+	started  chan struct{}
+}
+
+func (w *interruptWorker) Work(ctx context.Context, _ *river.Job[interruptArgs]) error {
+	if w.attempts.Add(1) == 1 {
+		close(w.started)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+type defaultArgs struct {
+	CorrelationID string `json:"correlation_id"`
+}
+
+func (defaultArgs) Kind() string { return "g16_default" }
+
+type defaultWorker struct {
+	river.WorkerDefaults[defaultArgs]
+	count *atomic.Int32
+}
+
+func (w *defaultWorker) Work(context.Context, *river.Job[defaultArgs]) error {
+	w.count.Add(1)
+	return nil
+}
+
+func TestRiverRedactsRawErrorsAndPanics(t *testing.T) {
+	apptest.WithPostgres(t, migrations.Files, func(db apptest.Postgres) {
+		ctx := context.Background()
+		registry, err := telemetry.NewRegistry()
+		if err != nil {
+			t.Fatalf("new registry: %v", err)
+		}
+		metrics, err := jobs.NewMetrics(registry, db.Pool)
+		if err != nil {
+			t.Fatalf("new job metrics: %v", err)
+		}
+		var logs syncBuffer
+		jobRegistry := jobs.NewRegistry()
+		jobRegistry.Register(jobs.Definition{
+			Workers: []jobs.WorkerRegistration{
+				jobs.Worker(secretErrorWorker{}),
+				jobs.Worker(secretPanicWorker{}),
+			},
+			Queues: map[string]river.QueueConfig{g16Queue: {MaxWorkers: 1}},
+		})
+		client, err := jobs.NewClient(db.Pool, jobRegistry, jobTestLogger(&logs), metrics)
+		if err != nil {
+			t.Fatalf("new running client: %v", err)
+		}
+		if err := client.Start(context.WithoutCancel(ctx)); err != nil {
+			t.Fatalf("start running client: %v", err)
+		}
+		t.Cleanup(func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = client.Stop(stopCtx)
+		})
+		errResult, err := client.Insert(ctx, secretErrorArgs{CorrelationID: "secret-error-corr"}, nil)
+		if err != nil {
+			t.Fatalf("insert error job: %v", err)
+		}
+		panicResult, err := client.Insert(ctx, secretPanicArgs{CorrelationID: "secret-panic-corr"}, nil)
+		if err != nil {
+			t.Fatalf("insert panic job: %v", err)
+		}
+		waitFor(t, "error and panic jobs discarded", func() bool {
+			return riverJobState(t, db.Pool, errResult.Job.ID) == "discarded" &&
+				riverJobState(t, db.Pool, panicResult.Job.ID) == "discarded"
+		})
+		waitFor(t, "correlated terminal records", func() bool {
+			records := parseJSONLogs(t, logs.String())
+			return findLog(records, func(record map[string]any) bool {
+				return record["msg"] == "river job completed" &&
+					record["correlation_id"] == "secret-error-corr" &&
+					record["outcome"] == "terminal_failure"
+			}) != nil && findLog(records, func(record map[string]any) bool {
+				return record["msg"] == "river job completed" &&
+					record["correlation_id"] == "secret-panic-corr" &&
+					record["outcome"] == "terminal_failure"
+			}) != nil
+		})
+		if strings.Contains(logs.String(), "synthetic-private-value") {
+			t.Fatalf("river logs leaked error or panic details:\n%s", logs.String())
+		}
+	})
+}
+
+func TestRiverInterruptionIsNotTerminalFailure(t *testing.T) {
+	apptest.WithPostgres(t, migrations.Files, func(db apptest.Postgres) {
+		ctx := context.Background()
+		registry, err := telemetry.NewRegistry()
+		if err != nil {
+			t.Fatalf("new registry: %v", err)
+		}
+		metrics, err := jobs.NewMetrics(registry, db.Pool)
+		if err != nil {
+			t.Fatalf("new job metrics: %v", err)
+		}
+		var attempts atomic.Int32
+		interrupt := &interruptWorker{attempts: &attempts, started: make(chan struct{})}
+		var logs syncBuffer
+		register := func(registrar jobs.Registrar) {
+			registrar(jobs.Definition{
+				Workers: []jobs.WorkerRegistration{jobs.Worker(interrupt)},
+				Queues:  map[string]river.QueueConfig{g16Queue: {MaxWorkers: 1}},
+			})
+		}
+		firstRegistry := jobs.NewRegistry()
+		register(firstRegistry.Register)
+		first, err := jobs.NewClient(db.Pool, firstRegistry, jobTestLogger(&logs), metrics)
+		if err != nil {
+			t.Fatalf("new first client: %v", err)
+		}
+		if err := first.Start(context.WithoutCancel(ctx)); err != nil {
+			t.Fatalf("start first client: %v", err)
+		}
+		result, err := first.Insert(ctx, interruptArgs{CorrelationID: "interrupt-corr"}, nil)
+		if err != nil {
+			t.Fatalf("insert interrupt job: %v", err)
+		}
+		select {
+		case <-interrupt.started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("interrupt job did not start")
+		}
+		hardCtx, cancelHard := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := first.StopAndCancel(hardCtx); err != nil {
+			cancelHard()
+			t.Fatalf("stop first client: %v", err)
+		}
+		cancelHard()
+		waitFor(t, "interrupted job returned to available", func() bool {
+			return riverJobState(t, db.Pool, result.Job.ID) == "available"
+		})
+		if got := counterValue(t, registry, "framework_river_job_attempts_total", map[string]string{
+			"kind": "g16_interrupt", "queue": g16Queue, "outcome": "terminal_failure",
+		}); got != 0 {
+			t.Fatalf("interrupted job terminal failure counter = %v, want 0", got)
+		}
+		if got := counterValue(t, registry, "framework_river_job_attempts_total", map[string]string{
+			"kind": "g16_interrupt", "queue": g16Queue, "outcome": "interrupted",
+		}); got != 1 {
+			t.Fatalf("interrupted job counter = %v, want 1", got)
+		}
+		secondRegistry := jobs.NewRegistry()
+		register(secondRegistry.Register)
+		second, err := jobs.NewClient(db.Pool, secondRegistry, jobTestLogger(&logs), metrics)
+		if err != nil {
+			t.Fatalf("new second client: %v", err)
+		}
+		if err := second.Start(context.WithoutCancel(ctx)); err != nil {
+			t.Fatalf("start second client: %v", err)
+		}
+		t.Cleanup(func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = second.Stop(stopCtx)
+		})
+		waitFor(t, "interrupted job succeeds after restart", func() bool {
+			return riverJobState(t, db.Pool, result.Job.ID) == "completed"
+		})
+		if got := counterValue(t, registry, "framework_river_job_attempts_total", map[string]string{
+			"kind": "g16_interrupt", "queue": g16Queue, "outcome": "ok",
+		}); got != 1 {
+			t.Fatalf("restarted job ok counter = %v, want 1", got)
+		}
+	})
+}
+
+type missingExportArgs struct {
+	ExportID      string `json:"export_id"`
+	CorrelationID string `json:"correlation_id"`
+}
+
+func (missingExportArgs) Kind() string { return "users.export" }
+func (missingExportArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: "users", MaxAttempts: 3}
+}
+
+func TestDefaultQueueIncludedWhenAppsShareWorker(t *testing.T) {
+	apptest.WithPostgres(t, migrations.Files, func(db apptest.Postgres) {
+		ctx := context.Background()
+		for _, defaultFirst := range []bool{true, false} {
+			name := "named-first"
+			if defaultFirst {
+				name = "default-first"
+			}
+			t.Run(name, func(t *testing.T) {
+				registry, err := telemetry.NewRegistry()
+				if err != nil {
+					t.Fatalf("new registry: %v", err)
+				}
+				metrics, err := jobs.NewMetrics(registry, db.Pool)
+				if err != nil {
+					t.Fatalf("new job metrics: %v", err)
+				}
+				var defaultWorked atomic.Int32
+				defaultDef := jobs.Definition{
+					Workers: []jobs.WorkerRegistration{jobs.Worker(&defaultWorker{count: &defaultWorked})},
+				}
+				usersApp, err := users.New(db.Pool, users.Config{})
+				if err != nil {
+					t.Fatalf("create users app: %v", err)
+				}
+				jobRegistry := jobs.NewRegistry()
+				if defaultFirst {
+					jobRegistry.Register(defaultDef)
+					usersApp.RegisterJobs(jobRegistry.Register)
+				} else {
+					usersApp.RegisterJobs(jobRegistry.Register)
+					jobRegistry.Register(defaultDef)
+				}
+				client, err := jobs.NewClient(db.Pool, jobRegistry, nil, metrics)
+				if err != nil {
+					t.Fatalf("new running client: %v", err)
+				}
+				if err := client.Start(context.WithoutCancel(ctx)); err != nil {
+					t.Fatalf("start running client: %v", err)
+				}
+				stopped := false
+				t.Cleanup(func() {
+					if stopped {
+						return
+					}
+					stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = client.Stop(stopCtx)
+				})
+				defaultJob, err := client.Insert(ctx, defaultArgs{CorrelationID: "default-corr"}, nil)
+				if err != nil {
+					t.Fatalf("insert default job: %v", err)
+				}
+				// Insert directly into the named queue with a missing export row:
+				// CompleteExport treats missing rows as already satisfied.
+				namedJob, err := client.Insert(ctx, missingExportArgs{
+					ExportID: "00000000-0000-4000-8000-000000000000", CorrelationID: "named-corr",
+				}, nil)
+				if err != nil {
+					t.Fatalf("insert named job: %v", err)
+				}
+				waitFor(t, "both jobs completed within limits", func() bool {
+					return defaultWorked.Load() == 1 &&
+						riverJobState(t, db.Pool, defaultJob.Job.ID) == "completed" &&
+						riverJobState(t, db.Pool, namedJob.Job.ID) == "completed"
+				})
+				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err = client.Stop(stopCtx)
+				cancel()
+				if err != nil {
+					t.Fatalf("stop client: %v", err)
+				}
+				stopped = true
+			})
+		}
+	})
 }

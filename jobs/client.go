@@ -58,7 +58,7 @@ func NewClient(
 		return nil, err
 	}
 	config := &river.Config{
-		Logger:       logger,
+		Logger:       newRiverLogger(logger),
 		Workers:      workers,
 		Queues:       queues,
 		PeriodicJobs: registry.periodicJobs(),

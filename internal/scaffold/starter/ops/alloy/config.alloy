@@ -4,30 +4,41 @@
 
 discovery.docker "app" {
 	host = "unix:///var/run/docker.sock"
+
+	filter {
+		name   = "label"
+		values = ["framework.logs=true"]
+	}
 }
 
 discovery.relabel "app" {
 	targets = discovery.docker.app.targets
 
 	rule {
-		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		source_labels = ["__meta_docker_container_label_framework_logs"]
+		regex         = "true"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_framework_role"]
 		regex         = "api|worker"
 		action        = "keep"
 	}
 
 	rule {
-		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		source_labels = ["__meta_docker_container_label_framework_role"]
 		target_label  = "role"
 	}
 
 	rule {
-		target_label = "service"
-		replacement  = "garden"
+		source_labels = ["__meta_docker_container_label_framework_service"]
+		target_label  = "service"
 	}
 
 	rule {
-		target_label = "environment"
-		replacement  = "development"
+		source_labels = ["__meta_docker_container_label_framework_environment"]
+		target_label  = "environment"
 	}
 }
 

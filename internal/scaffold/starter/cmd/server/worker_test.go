@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -294,4 +295,29 @@ func workerTestLogger(buf *syncBuffer) *slog.Logger {
 	cfg := telemetryWorkerLog()
 	cfg.Output = buf
 	return telemetry.NewLogger(cfg)
+}
+
+func TestWorkerFailedStartReleasesAdminListener(t *testing.T) {
+	dsn := newTestDatabase(t)
+	applyMigrations(t, dsn)
+	cfg := config.WorkerConfig{
+		Database: postgres.Config{URL: dsn},
+		Admin:    config.AdminConfig{Addr: "127.0.0.1:0"},
+		Log:      telemetryWorkerLog(),
+	}
+	w, err := newWorker(context.Background(), cfg, workerOptions{Logger: workerTestLogger(&syncBuffer{})})
+	if err != nil {
+		t.Fatalf("new worker: %v", err)
+	}
+	w.pool.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := w.run(ctx); err == nil {
+		t.Fatal("worker run unexpectedly succeeded with a closed pool")
+	}
+	listener, err := net.Listen("tcp", w.adminAddr)
+	if err != nil {
+		t.Fatalf("admin address %s remained bound after failed start: %v", w.adminAddr, err)
+	}
+	_ = listener.Close()
 }

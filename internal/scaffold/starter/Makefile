@@ -1,6 +1,5 @@
 SHELL := /bin/sh
 export GOTOOLCHAIN := go1.26.12
-TEST_COMPOSE := docker compose -f compose.test.yaml -p $(shell basename "$$PWD" | tr '[:upper:]' '[:lower:]')
 
 .PHONY: check check-ci check-generated generate test-postgres test-rabbit test-compose
 
@@ -44,9 +43,11 @@ check-generated:
 
 test-postgres:
 	@set -eu; \
-	trap '$(TEST_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
-	$(TEST_COMPOSE) up -d --wait postgres; \
-	port=$$($(TEST_COMPOSE) port postgres 5432 | awk -F: '{print $$NF}'); \
+	project="app-test-$$(date +%s)-$$$$"; \
+	compose() { docker compose -f compose.test.yaml -p "$$project" "$$@"; }; \
+	trap 'compose down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
+	compose up -d --wait postgres; \
+	port=$$(compose port postgres 5432 | awk -F: '{print $$NF}'); \
 	test -n "$$port" || { echo "postgres test port not found" >&2; exit 1; }; \
 	FRAMEWORK_REQUIRE_POSTGRES=1 \
 	FRAMEWORK_TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$$port/postgres?sslmode=disable" \
@@ -54,10 +55,12 @@ test-postgres:
 
 test-rabbit:
 	@set -eu; \
-	trap '$(TEST_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
-	$(TEST_COMPOSE) up -d --wait postgres rabbitmq; \
-	port=$$($(TEST_COMPOSE) port postgres 5432 | awk -F: '{print $$NF}'); \
-	rabbit_port=$$($(TEST_COMPOSE) port rabbitmq 5672 | awk -F: '{print $$NF}'); \
+	project="app-test-$$(date +%s)-$$$$"; \
+	compose() { docker compose -f compose.test.yaml -p "$$project" "$$@"; }; \
+	trap 'compose down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
+	compose up -d --wait postgres rabbitmq; \
+	port=$$(compose port postgres 5432 | awk -F: '{print $$NF}'); \
+	rabbit_port=$$(compose port rabbitmq 5672 | awk -F: '{print $$NF}'); \
 	test -n "$$port" || { echo "postgres test port not found" >&2; exit 1; }; \
 	test -n "$$rabbit_port" || { echo "rabbitmq test port not found" >&2; exit 1; }; \
 	FRAMEWORK_REQUIRE_POSTGRES=1 \
@@ -68,7 +71,9 @@ test-rabbit:
 
 test-compose:
 	@set -eu; \
-	created=0; \
-	if [ ! -d vendor ]; then go mod vendor; created=1; fi; \
-	trap 'if [ "$$created" = "1" ]; then rm -rf vendor; fi' EXIT INT TERM; \
+	stage=$$(mktemp -d); \
+	trap 'rm -rf "$$stage"' EXIT INT TERM; \
+	tar -cf - --exclude=.git --exclude=.env --exclude=vendor . | (cd "$$stage" && tar -xf -); \
+	cd "$$stage"; \
+	go mod vendor; \
 	FRAMEWORK_TEST_COMPOSE=1 go test -count=1 -run TestComposeStackSmoke ./cmd/server

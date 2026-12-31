@@ -20,6 +20,7 @@ services:
 
   rabbitmq:
     image: rabbitmq:4.1-management-alpine
+    hostname: rabbitmq
     profiles: ["rabbit"]
     restart: unless-stopped
     environment:
@@ -37,7 +38,7 @@ services:
 
   migrate:
     build: .
-    image: ${APP_IMAGE:-framework-app:local}
+    image: ${APP_IMAGE:-${COMPOSE_PROJECT_NAME:-framework-app}:local}
     command: ["migrate"]
     restart: "no"
     env_file:
@@ -50,7 +51,7 @@ services:
 
   api:
     build: .
-    image: ${APP_IMAGE:-framework-app:local}
+    image: ${APP_IMAGE:-${COMPOSE_PROJECT_NAME:-framework-app}:local}
     command: ["serve"]
     restart: unless-stopped
     env_file:
@@ -61,7 +62,8 @@ services:
       ADMIN_ADDR: ":9090"
       RABBIT_URL: ${COMPOSE_RABBIT_URL:-}
       RABBIT_EXCHANGE: ${RABBIT_EXCHANGE:-framework.events}
-      RABBIT_EXPECTED_BINDINGS: ${RABBIT_EXPECTED_BINDINGS:-progress.users.deleted:users.deleted.v1}
+      RABBIT_EXPECTED_BINDINGS: "${RABBIT_EXPECTED_BINDINGS:-${PROGRESS_QUEUE:-progress.users.deleted}:users.deleted.v1}"
+      LOG_FORMAT: ${LOG_FORMAT:-json}
     depends_on:
       postgres:
         condition: service_healthy
@@ -79,6 +81,11 @@ services:
       timeout: 3s
       retries: 12
       start_period: 5s
+    labels:
+      framework.logs: "true"
+      framework.role: api
+      framework.service: "${SERVICE_NAME:-garden}"
+      framework.environment: "${ENVIRONMENT:-development}"
     deploy:
       resources:
         limits:
@@ -87,7 +94,7 @@ services:
 
   worker:
     build: .
-    image: ${APP_IMAGE:-framework-app:local}
+    image: ${APP_IMAGE:-${COMPOSE_PROJECT_NAME:-framework-app}:local}
     command: ["worker"]
     restart: unless-stopped
     env_file:
@@ -98,6 +105,7 @@ services:
       RABBIT_URL: ${COMPOSE_RABBIT_URL:-}
       RABBIT_EXCHANGE: ${RABBIT_EXCHANGE:-framework.events}
       PROGRESS_QUEUE: ${PROGRESS_QUEUE:-progress.users.deleted}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
     depends_on:
       postgres:
         condition: service_healthy
@@ -112,6 +120,11 @@ services:
       timeout: 3s
       retries: 12
       start_period: 5s
+    labels:
+      framework.logs: "true"
+      framework.role: worker
+      framework.service: "${SERVICE_NAME:-garden}"
+      framework.environment: "${ENVIRONMENT:-development}"
     deploy:
       resources:
         limits:
