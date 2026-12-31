@@ -1,5 +1,5 @@
 # Build the single server binary used by migrate, api and worker.
-FROM golang:1.26.12-alpine AS build
+FROM golang:{{GO_VERSION}}-alpine AS build
 WORKDIR /src
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server

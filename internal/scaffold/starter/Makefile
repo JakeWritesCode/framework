@@ -1,5 +1,5 @@
 SHELL := /bin/sh
-export GOTOOLCHAIN := go1.26.12
+export GOTOOLCHAIN := go{{GO_VERSION}}
 
 .PHONY: check check-ci check-generated generate test-postgres test-rabbit test-compose
 

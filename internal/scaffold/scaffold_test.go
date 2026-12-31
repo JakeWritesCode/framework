@@ -71,7 +71,7 @@ func TestStarterManifestPackagesOnlyExplicitFiles(t *testing.T) {
 }
 
 func TestRenderStarterRewritesProjectImportsOnly(t *testing.T) {
-	files, err := renderStarter("example.com/orchard")
+	files, err := renderStarter("example.com/orchard", "1.27.5")
 	if err != nil {
 		t.Fatalf("render starter: %v", err)
 	}
@@ -107,6 +107,12 @@ func TestRenderStarterRewritesProjectImportsOnly(t *testing.T) {
 	compose := string(files["compose.yaml"])
 	if strings.Index(compose, "\n  rabbitmq:") > strings.Index(compose, "\nvolumes:") {
 		t.Errorf("compose.yaml rabbitmq service is not under services:\n%s", compose)
+	}
+	if dockerfile := string(files["Dockerfile"]); !strings.Contains(dockerfile, "golang:1.27.5-alpine") || strings.Contains(dockerfile, "{{GO_VERSION}}") {
+		t.Errorf("Dockerfile Go version was not rendered from go.mod:\n%s", dockerfile)
+	}
+	if makefile := string(files["Makefile"]); !strings.Contains(makefile, "GOTOOLCHAIN := go1.27.5") || strings.Contains(makefile, "{{GO_VERSION}}") {
+		t.Errorf("Makefile GOTOOLCHAIN was not rendered from go.mod:\n%s", makefile)
 	}
 }
 
@@ -212,7 +218,7 @@ func TestPlanAddUsersAllocatesNextMigrationNumbersAndSkipsHostFiles(t *testing.T
 	if err := os.WriteFile(filepath.Join(migrationsDir, "migrations.go"), []byte(existingMigrationsGo), 0o644); err != nil {
 		t.Fatalf("write existing migrations.go: %v", err)
 	}
-	rendered, err := renderStarter("example.com/existing")
+	rendered, err := renderStarter("example.com/existing", "1.27.5")
 	if err != nil {
 		t.Fatalf("render starter: %v", err)
 	}
@@ -283,7 +289,7 @@ func TestPlanAddUsersAllocatesNextMigrationNumbersAndSkipsHostFiles(t *testing.T
 
 func TestPlanAddUsersUsesFirstNumbersWhenProjectHasNoMigrations(t *testing.T) {
 	root := t.TempDir()
-	rendered, err := renderStarter("example.com/fresh")
+	rendered, err := renderStarter("example.com/fresh", "1.27.5")
 	if err != nil {
 		t.Fatalf("render starter: %v", err)
 	}

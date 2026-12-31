@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -52,6 +53,7 @@ type AddResult struct {
 }
 
 type goModInfo struct {
+	Go     string `json:"Go"`
 	Module struct {
 		Path string `json:"Path"`
 	} `json:"Module"`
@@ -93,7 +95,11 @@ func Init(ctx context.Context, dir string) error {
 			strings.Join(existing.files, ", "),
 		)
 	}
-	files, err := renderStarter(info.Module.Path)
+	goVersion, err := starterGoVersion(info)
+	if err != nil {
+		return err
+	}
+	files, err := renderStarter(info.Module.Path, goVersion)
 	if err != nil {
 		return err
 	}
@@ -129,7 +135,11 @@ func AddUsers(ctx context.Context, dir string) (AddResult, error) {
 	if err := validateModulePath(info.Module.Path); err != nil {
 		return result, err
 	}
-	rendered, err := renderStarter(info.Module.Path)
+	goVersion, err := starterGoVersion(info)
+	if err != nil {
+		return result, err
+	}
+	rendered, err := renderStarter(info.Module.Path, goVersion)
 	if err != nil {
 		return result, err
 	}
@@ -464,10 +474,25 @@ func frameworkVersion(ctx context.Context, dir string, info goModInfo) (string, 
 	return "v0.0.0", nil
 }
 
-func renderStarter(modulePath string) (map[string][]byte, error) {
+// starterGoVersion reads the Go version declared by the target module so the
+// starter Dockerfile and Makefile match go.mod whatever toolchain created it.
+func starterGoVersion(info goModInfo) (string, error) {
+	version := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(info.Go), "go"))
+	if version == "" {
+		version = strings.TrimSpace(strings.TrimPrefix(runtime.Version(), "go"))
+	}
+	if version == "" || strings.ContainsAny(version, " \t\r\n\"'`/") {
+		return "", fmt.Errorf("framework init: invalid go.mod Go version %q", info.Go)
+	}
+	return version, nil
+}
+
+func renderStarter(modulePath, goVersion string) (map[string][]byte, error) {
 	files := make(map[string][]byte, len(starterManifest))
 	oldPrefix := []byte(StarterImportPrefix)
 	newPrefix := []byte(modulePath)
+	goVersionPlaceholder := []byte("{{GO_VERSION}}")
+	goVersionValue := []byte(goVersion)
 	for _, source := range starterManifest {
 		rel := strings.TrimPrefix(source, "starter/")
 		if rel == source || rel == "" {
@@ -482,6 +507,7 @@ func renderStarter(modulePath string) (map[string][]byte, error) {
 			return nil, fmt.Errorf("framework init: read starter %s: %w", source, err)
 		}
 		data = bytes.ReplaceAll(data, oldPrefix, newPrefix)
+		data = bytes.ReplaceAll(data, goVersionPlaceholder, goVersionValue)
 		if strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, ".gen.go") {
 			formatted, formatErr := format.Source(data)
 			if formatErr != nil {
