@@ -2,7 +2,7 @@ SHELL := /bin/sh
 export GOTOOLCHAIN := go1.26.12
 GENERATED_API := internal/scaffold/starter/internal/users/internal/ingress/api/api.gen.go
 
-.PHONY: check check-ci check-generated generate prepare-test-modules test-postgres test-rabbit test-starter test-compose test-ops
+.PHONY: check check-ci check-generated generate prepare-test-modules test-postgres test-redis test-rabbit test-starter test-compose test-ops
 
 check:
 	go build ./...
@@ -45,6 +45,18 @@ test-postgres:
 	FRAMEWORK_REQUIRE_POSTGRES=1 \
 	FRAMEWORK_TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:$$port/postgres?sslmode=disable" \
 	go test -race -count=1 ./...
+
+test-redis:
+	@set -eu; \
+	project="framework-test-$$(date +%s)-$$$$"; \
+	compose() { docker compose -f compose.test.yaml -p "$$project" "$$@"; }; \
+	trap 'compose down -v --remove-orphans >/dev/null 2>&1 || true' EXIT INT TERM; \
+	compose up -d --wait redis; \
+	port=$$(compose port redis 6379 | awk -F: '{print $$NF}'); \
+	test -n "$$port" || { echo "redis test port not found" >&2; exit 1; }; \
+	FRAMEWORK_REQUIRE_REDIS=1 \
+	FRAMEWORK_TEST_REDIS_URL="redis://127.0.0.1:$$port/0" \
+	go test -race -count=1 ./redis/... ./ratelimit/...
 
 test-rabbit:
 	@set -eu; \
