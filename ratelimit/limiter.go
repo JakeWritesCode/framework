@@ -29,8 +29,14 @@ type Config struct {
 	Default Limit
 	// Hosts maps a hostname or parent domain to its budget. A parent domain
 	// entry covers its subdomains unless a longer match exists.
-	Hosts  map[string]Limit
-	Prefix string
+	Hosts map[string]Limit
+	// Resolve optionally maps a normalised target host to a bucket and limit,
+	// overriding Hosts/Default for that request. It lets callers plug in a
+	// dynamic or multi-dimensional policy (for example per retailer and
+	// outbound source) without rebuilding the limiter. It must be safe for
+	// concurrent use; when ok is false the static Hosts/Default rules apply.
+	Resolve func(target string) (bucket string, limit Limit, ok bool)
+	Prefix  string
 	// FailOpen allows requests when Redis is unavailable instead of returning
 	// an error. The default is fail-closed.
 	FailOpen bool
@@ -44,6 +50,7 @@ type Limiter struct {
 	client       *goredis.Client
 	defaultLimit Limit
 	hosts        map[string]Limit
+	resolveFn    func(target string) (bucket string, limit Limit, ok bool)
 	prefix       string
 	failOpen     bool
 	logger       *slog.Logger
@@ -98,6 +105,7 @@ func New(cfg Config) (*Limiter, error) {
 		client:       cfg.Client,
 		defaultLimit: cfg.Default,
 		hosts:        hosts,
+		resolveFn:    cfg.Resolve,
 		prefix:       prefix,
 		failOpen:     cfg.FailOpen,
 		logger:       logger,
@@ -112,7 +120,10 @@ func (l *Limiter) Allow(ctx context.Context, target string) (Decision, error) {
 	if err != nil {
 		return Decision{}, err
 	}
-	bucket, limit := l.resolve(host)
+	bucket, limit, err := l.resolveTarget(host)
+	if err != nil {
+		return Decision{}, err
+	}
 	return l.allow(ctx, bucket, limit)
 }
 
@@ -122,7 +133,10 @@ func (l *Limiter) Wait(ctx context.Context, target string) error {
 	if err != nil {
 		return err
 	}
-	bucket, limit := l.resolve(host)
+	bucket, limit, err := l.resolveTarget(host)
+	if err != nil {
+		return err
+	}
 	start := time.Now()
 	for {
 		decision, err := l.allow(ctx, bucket, limit)
@@ -195,6 +209,24 @@ func (l *Limiter) allow(ctx context.Context, bucket string, limit Limit) (Decisi
 // resolve picks the budget for a normalised hostname. Exact hosts beat parent
 // domains, and the longest matching parent wins; unlisted hosts get the
 // default budget in their own bucket.
+func (l *Limiter) resolveTarget(host string) (string, Limit, error) {
+	if l.resolveFn != nil {
+		bucket, limit, ok := l.resolveFn(host)
+		if ok {
+			normalised, err := normaliseBucket(bucket)
+			if err != nil {
+				return "", Limit{}, fmt.Errorf("ratelimit: resolve %q: %w", host, err)
+			}
+			if err := limit.validate(); err != nil {
+				return "", Limit{}, fmt.Errorf("ratelimit: resolve %q: %w", host, err)
+			}
+			return normalised, limit, nil
+		}
+	}
+	bucket, limit := l.resolve(host)
+	return bucket, limit, nil
+}
+
 func (l *Limiter) resolve(host string) (string, Limit) {
 	if limit, ok := l.hosts[host]; ok {
 		return host, limit
@@ -214,6 +246,17 @@ func (l *Limiter) resolve(host string) (string, Limit) {
 		return bestDomain, bestLimit
 	}
 	return host, l.defaultLimit
+}
+
+func normaliseBucket(raw string) (string, error) {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if value == "" {
+		return "", errors.New("bucket is empty")
+	}
+	if strings.ContainsAny(value, " \t\r\n:") {
+		return "", fmt.Errorf("bucket %q contains invalid characters", raw)
+	}
+	return value, nil
 }
 
 func (l *Limiter) bucketKey(bucket string) string {

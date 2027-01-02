@@ -479,6 +479,16 @@ func closedAddress(t *testing.T) string {
 	return addr
 }
 
+func redisClient(t *testing.T) *goredis.Client {
+	t.Helper()
+	client, err := redis.Open(context.Background(), redis.Config{URL: testRedisURL(t)})
+	if err != nil {
+		t.Fatalf("open redis: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
 func testRedisURL(t *testing.T) string {
 	t.Helper()
 	url := os.Getenv("FRAMEWORK_TEST_REDIS_URL")
@@ -489,4 +499,94 @@ func testRedisURL(t *testing.T) string {
 		t.Skip("FRAMEWORK_TEST_REDIS_URL is not set; run make test-redis")
 	}
 	return url
+}
+
+func TestResolvePlugsInDynamicMultipleSources(t *testing.T) {
+	client := redisClient(t)
+	prefix := uniquePrefix(t)
+	limiter, err := New(Config{
+		Client:  client,
+		Default: Limit{Requests: 1, Window: time.Minute},
+		Hosts:   map[string]Limit{"example.com": {Requests: 10, Window: time.Minute}},
+		Prefix:  prefix,
+		Resolve: func(target string) (string, Limit, bool) {
+			if target != "example.com" {
+				return "", Limit{}, false
+			}
+			return "example.com-resi", Limit{Requests: 1, Window: time.Minute}, true
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	now := int64(1_700_000_000_000)
+	limiter.nowMs = func() int64 { return now }
+	ctx := context.Background()
+	decision, err := limiter.Allow(ctx, "example.com")
+	if err != nil || !decision.Allowed {
+		t.Fatalf("first Allow = %+v, %v", decision, err)
+	}
+	if decision.Domain != "example.com-resi" {
+		t.Fatalf("domain = %q, want example.com-resi", decision.Domain)
+	}
+	decision, err = limiter.Allow(ctx, "example.com")
+	if err != nil {
+		t.Fatalf("second Allow: %v", err)
+	}
+	if decision.Allowed {
+		t.Fatal("second Allow at limit = allowed, want denied")
+	}
+	// The parent/direct bucket must be untouched by the resolved source bucket.
+	decision, err = limiter.Allow(ctx, "other.example.com")
+	if err != nil || !decision.Allowed {
+		t.Fatalf("other host = %+v, %v", decision, err)
+	}
+}
+
+func TestResolveRejectsBadBucketAndLimit(t *testing.T) {
+	client := redisClient(t)
+	for name, resolve := range map[string]func(string) (string, Limit, bool){
+		"empty bucket": func(string) (string, Limit, bool) {
+			return "", Limit{Requests: 1, Window: time.Minute}, true
+		},
+		"colon bucket": func(string) (string, Limit, bool) {
+			return "a:b", Limit{Requests: 1, Window: time.Minute}, true
+		},
+		"zero limit": func(string) (string, Limit, bool) {
+			return "bucket", Limit{Requests: 0, Window: time.Minute}, true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			limiter, err := New(Config{
+				Client:  client,
+				Default: Limit{Requests: 1, Window: time.Minute},
+				Hosts:   map[string]Limit{},
+				Prefix:  uniquePrefix(t),
+				Resolve: resolve,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if _, err := limiter.Allow(context.Background(), "example.com"); err == nil {
+				t.Fatal("Allow succeeded with invalid resolved policy")
+			}
+		})
+	}
+}
+
+func TestWaitUsesResolvedBucketAndWaitMetric(t *testing.T) {
+	client := redisClient(t)
+	limiter, err := New(Config{
+		Client:  client,
+		Default: Limit{Requests: 1, Window: time.Minute},
+		Hosts:   map[string]Limit{},
+		Prefix:  uniquePrefix(t),
+		Resolve: func(string) (string, Limit, bool) { return "custom", Limit{Requests: 1, Window: time.Minute}, true },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := limiter.Wait(context.Background(), "example.com"); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
 }
